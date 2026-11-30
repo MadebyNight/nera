@@ -1,0 +1,14 @@
+[Unit]
+Description=Nera Magpie Gateway & Web UI (RAM tmpfs)
+After=docker.service network.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/nera
+ExecStart=/opt/nera/gateway/start-magpie.sh
+ExecStop=/opt/nera/gateway/stop-magpie.sh
+
+[Install]
+WantedBy=multi-user.target

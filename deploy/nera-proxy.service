@@ -1,0 +1,14 @@
+[Unit]
+Description=Nera Magpie Auth & SSE Metering Proxy
+After=network.target nera-cloud.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/nera
+EnvironmentFile=/etc/nera/cloud.env
+ExecStart=/usr/bin/node /opt/nera/gateway/nera-proxy.mjs
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

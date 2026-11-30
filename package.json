@@ -1,0 +1,29 @@
+{
+  "name": "nera",
+  "version": "0.1.0",
+  "private": false,
+  "type": "module",
+  "description": "Self-hosted cloud + local orchestration control plane for AI coding agents",
+  "license": "Apache-2.0",
+  "author": "MadebyNight",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "init:workspace": "node scripts/init-workspace.mjs",
+    "onboarding:check": "node scripts/check-onboarding.mjs",
+    "memory": "node tools/memory.mjs",
+    "cloud": "node cloud/server.mjs",
+    "cloud:watchdog": "node cloud/watchdog.mjs",
+    "proxy": "node gateway/nera-proxy.mjs",
+    "totp": "node gateway/totp-gate.mjs",
+    "local": "node local/daemon.mjs",
+    "local:watchdog": "node local/watchdog.mjs",
+    "gate:test-email": "node nera_gate/runner.mjs --test-email"
+  },
+  "dependencies": {
+    "proper-lockfile": "^4.1.2",
+    "ws": "^8.18.0"
+  }
+}

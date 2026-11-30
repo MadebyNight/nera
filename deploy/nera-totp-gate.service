@@ -1,0 +1,16 @@
+[Unit]
+Description=Nera TOTP 2FA Gate for Magpie Web UI
+After=network.target nera-magpie.service
+# Optional service. Requires NERA_TOTP_ENABLED=1 in /etc/nera/cloud.env.
+# When disabled the process exits 0 immediately and is not restarted.
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/nera
+EnvironmentFile=/etc/nera/cloud.env
+ExecStart=/usr/bin/node /opt/nera/gateway/totp-gate.mjs
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

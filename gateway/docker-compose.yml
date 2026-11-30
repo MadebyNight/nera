@@ -1,0 +1,25 @@
+services:
+  magpie:
+    image: ghcr.io/yetone/magpie:latest
+    container_name: nera-magpie
+    restart: unless-stopped
+    command: ["web", "--addr", "0.0.0.0:3430", "--no-open", "--gateway"]
+    ports:
+      - "127.0.0.1:3425:3425"
+      - "127.0.0.1:3430:3430"
+    environment:
+      - MAGPIE_PORT=3425
+      - MAGPIE_ADDR=0.0.0.0:3425
+      - MAGPIE_ALLOW_IPS=${MAGPIE_ALLOW_IPS:-127.0.0.1,172.16.0.0/12}
+      - MAGPIE_WEB_KEY=${MAGPIE_WEB_KEY:-}
+      - MAGPIE_WEB_URL=${MAGPIE_WEB_URL:-https://magpie.example.com}
+    volumes:
+      - /run/nera-magpie/config:/config
+    tmpfs:
+      - /config/cache:rw,exec,nosuid,nodev,size=512m,uid=65532,gid=65532
+    networks:
+      - nera-net
+
+networks:
+  nera-net:
+    driver: bridge

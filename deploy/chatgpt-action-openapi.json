@@ -1,0 +1,105 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Nera Virtual Mailbox API",
+    "version": "1.0.0",
+    "description": "Send tasks to Nera and read replies from Nera's cloud control plane."
+  },
+  "servers": [
+    {
+      "url": "https://nera.example.com"
+    }
+  ],
+  "paths": {
+    "/api/mailbox/send": {
+      "post": {
+        "operationId": "sendToNera",
+        "summary": "Send a message or task to Nera",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["content"],
+                "properties": {
+                  "thread_id": { "type": "string", "description": "Optional existing conversation thread ID" },
+                  "channel": { "type": "string", "default": "chatgpt_mcp" },
+                  "sender": { "type": "string", "default": "user" },
+                  "subject": { "type": "string", "description": "Short task title" },
+                  "content": { "type": "string", "description": "Full request or task description" },
+                  "target_node": { "type": "string", "enum": ["cloud", "local"], "default": "cloud" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Task queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message_id": { "type": "string" },
+                    "thread_id": { "type": "string" },
+                    "task_id": { "type": "string" },
+                    "status": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/mailbox/inbox": {
+      "get": {
+        "operationId": "checkNeraInbox",
+        "summary": "Fetch replies from Nera",
+        "parameters": [
+          {
+            "name": "thread_id",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "unread_only",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "boolean", "default": true }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Inbox messages",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "messages": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": { "type": "string" },
+                          "subject": { "type": "string" },
+                          "content": { "type": "string" },
+                          "task_status": { "type": "string" },
+                          "created_at": { "type": "integer" }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

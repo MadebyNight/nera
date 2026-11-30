@@ -1,0 +1,216 @@
+/*
+ * Apple HIG Liquid Glass Design System (shared web component library)
+ * Spec: Materials (blur 28px + saturate 180%), Vibrancy, Concentric Squircle corners,
+ *       SF Pro typography, Light/Dark mode, and Accessibility fallbacks.
+ */
+
+:root {
+  color-scheme: light dark;
+  --hig-bg: #f2f4f8;
+  --hig-orb-1: rgba(0, 122, 255, 0.28);
+  --hig-orb-2: rgba(88, 86, 214, 0.24);
+  --hig-orb-3: rgba(52, 199, 89, 0.18);
+  --hig-glass-bg: rgba(255, 255, 255, 0.64);
+  --hig-glass-border: rgba(255, 255, 255, 0.72);
+  --hig-glass-highlight: rgba(255, 255, 255, 0.85);
+  --hig-control-bg: rgba(255, 255, 255, 0.56);
+  --hig-control-border: rgba(60, 60, 67, 0.16);
+  --hig-text: rgba(0, 0, 0, 0.88);
+  --hig-text-secondary: rgba(60, 60, 67, 0.68);
+  --hig-accent: #007aff;
+  --hig-accent-hover: #0066d6;
+  --hig-accent-soft: rgba(0, 122, 255, 0.10);
+  --hig-accent-border: rgba(0, 122, 255, 0.18);
+  --hig-accent-ring: rgba(0, 122, 255, 0.28);
+  --hig-danger: #ff3b30;
+  --hig-danger-bg: rgba(255, 59, 48, 0.10);
+  --hig-shadow: 0 24px 60px rgba(15, 23, 42, 0.12), 0 4px 16px rgba(15, 23, 42, 0.06);
+  --hig-font: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --hig-bg: #0a0c12;
+    --hig-orb-1: rgba(10, 132, 255, 0.34);
+    --hig-orb-2: rgba(94, 92, 230, 0.30);
+    --hig-orb-3: rgba(48, 209, 88, 0.16);
+    --hig-glass-bg: rgba(30, 32, 40, 0.62);
+    --hig-glass-border: rgba(255, 255, 255, 0.16);
+    --hig-glass-highlight: rgba(255, 255, 255, 0.14);
+    --hig-control-bg: rgba(255, 255, 255, 0.07);
+    --hig-control-border: rgba(255, 255, 255, 0.16);
+    --hig-text: rgba(255, 255, 255, 0.94);
+    --hig-text-secondary: rgba(235, 235, 245, 0.62);
+    --hig-accent: #0a84ff;
+    --hig-accent-hover: #409cff;
+    --hig-accent-soft: rgba(10, 132, 255, 0.16);
+    --hig-accent-border: rgba(10, 132, 255, 0.24);
+    --hig-accent-ring: rgba(10, 132, 255, 0.34);
+    --hig-danger: #ff453a;
+    --hig-danger-bg: rgba(255, 69, 58, 0.16);
+    --hig-shadow: 0 32px 80px rgba(0, 0, 0, 0.55), 0 4px 20px rgba(0, 0, 0, 0.35);
+  }
+}
+
+* { box-sizing: border-box; }
+
+.hig-stage {
+  margin: 0;
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: var(--hig-bg);
+  font-family: var(--hig-font);
+  -webkit-font-smoothing: antialiased;
+  color: var(--hig-text);
+  overflow: hidden;
+  position: relative;
+}
+
+.hig-ambient {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+.hig-orb {
+  position: absolute;
+  border-radius: 50%;
+  filter: blur(80px);
+  opacity: 0.9;
+  animation: hig-float 16s ease-in-out infinite alternate;
+}
+.hig-orb-1 { width: 420px; height: 420px; background: var(--hig-orb-1); top: -10%; left: 12%; }
+.hig-orb-2 { width: 460px; height: 460px; background: var(--hig-orb-2); bottom: -14%; right: 10%; animation-delay: -5s; }
+.hig-orb-3 { width: 320px; height: 320px; background: var(--hig-orb-3); top: 42%; left: 54%; animation-delay: -9s; }
+
+@keyframes hig-float {
+  0% { transform: translate3d(0, 0, 0) scale(1); }
+  100% { transform: translate3d(24px, -18px, 0) scale(1.06); }
+}
+
+.hig-glass-card {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  max-width: 392px;
+  padding: 36px 32px 32px;
+  border-radius: 28px;
+  corner-shape: squircle;
+  background: var(--hig-glass-bg);
+  backdrop-filter: blur(28px) saturate(180%);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  border: 0.5px solid var(--hig-glass-border);
+  box-shadow: var(--hig-shadow), inset 0 1px 0 var(--hig-glass-highlight);
+  text-align: center;
+}
+
+.hig-emblem {
+  width: 68px;
+  height: 68px;
+  margin: 0 auto 18px;
+  border-radius: 50%;
+  background: var(--hig-accent-soft);
+  border: 0.5px solid var(--hig-accent-border);
+  display: grid;
+  place-items: center;
+}
+.hig-emblem svg {
+  width: 30px;
+  height: 30px;
+  fill: none;
+  stroke: var(--hig-accent);
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.hig-title {
+  margin: 0 0 6px;
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.hig-subtitle {
+  margin: 0 0 26px;
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--hig-text-secondary);
+}
+
+.hig-alert-danger {
+  margin: 0 0 18px;
+  padding: 9px 14px;
+  border-radius: 12px;
+  background: var(--hig-danger-bg);
+  color: var(--hig-danger);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.hig-otp-row {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 8px;
+  margin-bottom: 22px;
+}
+
+.hig-otp-cell {
+  width: 100%;
+  height: 54px;
+  border-radius: 14px;
+  corner-shape: squircle;
+  border: 1px solid var(--hig-control-border);
+  background: var(--hig-control-bg);
+  color: var(--hig-text);
+  font-family: inherit;
+  font-size: 24px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  outline: none;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.12s ease;
+}
+
+.hig-otp-cell:focus {
+  border-color: var(--hig-accent);
+  box-shadow: 0 0 0 4px var(--hig-accent-ring);
+  transform: translateY(-1px);
+}
+
+.hig-btn-primary {
+  width: 100%;
+  height: 46px;
+  border: 0;
+  border-radius: 14px;
+  corner-shape: squircle;
+  background: var(--hig-accent);
+  color: #fff;
+  font-family: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  cursor: pointer;
+  transition: background 0.16s ease, transform 0.1s ease;
+  box-shadow: 0 6px 18px rgba(0, 122, 255, 0.28);
+}
+
+.hig-btn-primary:hover { background: var(--hig-accent-hover); }
+.hig-btn-primary:active { transform: scale(0.985); }
+
+.hig-footnote {
+  margin: 18px 0 0;
+  font-size: 12px;
+  color: var(--hig-text-secondary);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hig-orb { animation: none; }
+  .hig-otp-cell, .hig-btn-primary { transition: none; }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .hig-glass-card { backdrop-filter: none; -webkit-backdrop-filter: none; background: var(--hig-bg); }
+}

@@ -1,0 +1,33 @@
+nera.example.com {
+  # Cloud control plane (HTTP API + SSE + WebSocket /ws/node)
+  handle /api/* {
+    # Disable response buffering so /api/console/stream (SSE) flushes immediately.
+    reverse_proxy 127.0.0.1:8787 {
+      flush_interval -1
+    }
+  }
+  handle /mcp {
+    reverse_proxy 127.0.0.1:8787
+  }
+  handle /ws/node {
+    reverse_proxy 127.0.0.1:8787
+  }
+  handle /health {
+    reverse_proxy 127.0.0.1:8787
+  }
+
+  # Nera Metering & Passport Proxy (forwards to Magpie 3425)
+  handle /v1/* {
+    reverse_proxy 127.0.0.1:3426
+  }
+
+  # Live topology console (TOTP 2FA optional; token or session cookie required)
+  handle /* {
+    reverse_proxy 127.0.0.1:8787
+  }
+}
+
+# Magpie Admin Web UI (put behind nera-totp-gate or an SSH tunnel)
+magpie.example.com {
+  reverse_proxy 127.0.0.1:3427
+}

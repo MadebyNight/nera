@@ -1,0 +1,22 @@
+[
+  {
+    "name": "gate:pending",
+    "color": "FBCA04",
+    "description": "Nera Gate: 待门禁审核的 OpenSpec 提案"
+  },
+  {
+    "name": "gate:needs-fix",
+    "color": "D73A4A",
+    "description": "Nera Gate: L1 静态校验未通过，需修正"
+  },
+  {
+    "name": "gate:needs-clarification",
+    "color": "E99695",
+    "description": "Nera Gate: L2 异构审计驳回，需调研或澄清"
+  },
+  {
+    "name": "ready-for-dev",
+    "color": "0E8A16",
+    "description": "Nera Gate: L1+L2 双门禁通过，可派发本地开发"
+  }
+]

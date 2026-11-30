@@ -1,0 +1,26 @@
+node_modules/
+
+# Local secrets and per-deployment config
+.env
+.env.*
+!.env.example
+
+# Runtime state
+cloud/data/
+.last_good_commit
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+memory/.nera-cloud-accept.log
+run/
+logs/
+
+# Per-machine navigation and private data
+.machine
+machines/*/local/
+machines/*/_archive/
+
+.DS_Store
+__pycache__/
+*.pyc
