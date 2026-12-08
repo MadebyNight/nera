@@ -11,6 +11,7 @@ export function runL1Gate(l1WorkspaceDir, changeId, { openspecBin = 'openspec', 
   if (res.error) {
     return {
       passed: false,
+      unavailable: true,
       raw_output: `${rawOutput}\n${res.error.message}`.trim()
     };
   }

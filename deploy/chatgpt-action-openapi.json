@@ -28,7 +28,18 @@
                   "sender": { "type": "string", "default": "user" },
                   "subject": { "type": "string", "description": "Short task title" },
                   "content": { "type": "string", "description": "Full request or task description" },
-                  "target_node": { "type": "string", "enum": ["cloud", "local"], "default": "cloud" }
+                  "request_id": { "type": "string", "description": "Stable idempotency key when mounting a long task; reuse unchanged on transport retries" },
+                  "long_task": {
+                    "type": "object",
+                    "required": ["mode"],
+                    "description": "Omit for one-off tasks; otherwise mount a persistent goal or recurring task",
+                    "properties": {
+                      "mode": { "type": "string", "enum": ["goal", "recurring"] },
+                      "interval_sec": { "type": "integer", "minimum": 60, "maximum": 31536000 },
+                      "completion_criteria": { "type": "string" }
+                    }
+                  },
+                  "target_node": { "type": "string", "description": "auto, local, cloud, cloud-worker or the exact registered device ID", "default": "auto" }
                 }
               }
             }
@@ -45,6 +56,7 @@
                     "message_id": { "type": "string" },
                     "thread_id": { "type": "string" },
                     "task_id": { "type": "string" },
+                    "long_task_id": { "type": "string", "description": "Stable mounted-goal identifier when long_task was supplied" },
                     "status": { "type": "string" }
                   }
                 }

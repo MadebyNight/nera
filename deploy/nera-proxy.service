@@ -4,9 +4,11 @@ After=network.target nera-cloud.service
 
 [Service]
 Type=simple
-WorkingDirectory=/opt/nera
+WorkingDirectory=/opt/agent-memory
+StateDirectory=nera-gateway
+Environment=NERA_GATEWAY_SPOOL_DIR=/var/lib/nera-gateway/outbox
 EnvironmentFile=/etc/nera/cloud.env
-ExecStart=/usr/bin/node /opt/nera/gateway/nera-proxy.mjs
+ExecStart=/usr/bin/node /opt/agent-memory/gateway/nera-proxy.mjs
 Restart=always
 RestartSec=3
 

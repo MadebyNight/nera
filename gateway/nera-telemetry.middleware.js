@@ -1,5 +1,5 @@
 /**
- * Magpie telemetry & token circuit-breaker middleware.
+ * Magpie telemetry and Passport validation middleware.
  * Exports { onRequest, onResponse } hooks compatible with Magpie middleware pipeline.
  */
 
@@ -34,7 +34,7 @@ export function createNeraTelemetryMiddleware(options = {}) {
     }
   }
 
-  async function validatePassport(passportId, taskId, modelGroup) {
+  async function validatePassport(passportId, taskId, modelGroup, supervision = false) {
     if (!passportId) return !requirePassport;
     const cached = revokedCache.get(passportId);
     if (cached) {
@@ -42,7 +42,7 @@ export function createNeraTelemetryMiddleware(options = {}) {
       if (Date.now() - cached.checkedAt < CACHE_TTL_MS) {
         if (cached.blocked) return false;
         if (taskId && cached.taskId && cached.taskId !== taskId) return false;
-        if (modelGroup && modelGroup !== 'unknown' && cached.modelGroup && cached.modelGroup !== modelGroup) return false;
+        if (!supervision && modelGroup && modelGroup !== 'unknown' && cached.modelGroup && cached.modelGroup !== modelGroup) return false;
         return true;
       }
     }
@@ -61,9 +61,7 @@ export function createNeraTelemetryMiddleware(options = {}) {
       }
       const data = await res.json();
       const allowedStatus = data.status === 'issued' || data.status === 'active';
-      const expired = typeof data.expires_at === 'number' && data.expires_at <= Date.now();
-      const tokenExceeded = data.max_tokens > 0 && data.used_tokens >= data.max_tokens;
-      const blocked = !allowedStatus || expired || tokenExceeded;
+      const blocked = !allowedStatus;
       revokedCache.set(passportId, {
         blocked,
         checkedAt: Date.now(),
@@ -73,7 +71,7 @@ export function createNeraTelemetryMiddleware(options = {}) {
       });
       if (blocked) return false;
       if (taskId && data.task_id && data.task_id !== taskId) return false;
-      if (modelGroup && modelGroup !== 'unknown' && data.model_group && data.model_group !== modelGroup) return false;
+      if (!supervision && modelGroup && modelGroup !== 'unknown' && data.model_group && data.model_group !== modelGroup) return false;
       return true;
     } catch {
       return failOpen;
@@ -86,7 +84,8 @@ export function createNeraTelemetryMiddleware(options = {}) {
     const passportId = headers['x-nera-passport-id'] || headers['X-Nera-Passport-Id'] || null;
     const modelGroup = ctx.model || ctx.body?.model || 'unknown';
 
-    const valid = await validatePassport(passportId, taskId, modelGroup);
+    const supervision = (headers['x-nera-request-purpose'] || headers['X-Nera-Request-Purpose']) === 'supervision' && modelGroup === 'group/nera-brain';
+    const valid = await validatePassport(passportId, taskId, modelGroup, supervision);
     if (!valid) {
       const errCode = passportId ? 'passport_revoked_or_invalid' : 'missing_passport';
       if (typeof ctx.abort === 'function') {

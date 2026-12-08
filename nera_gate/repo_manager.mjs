@@ -26,14 +26,6 @@ export function syncRepoCache(parsedSpec, config, { spawnSyncImpl = spawnSync, s
           ['clone', '--depth', '1', '--branch', parsedSpec.base_branch, repoUrl, repoDir],
           { encoding: 'utf8', timeout: 60000 }
         );
-        if (cloneRes.status !== 0) {
-          fs.rmSync(repoDir, { recursive: true, force: true });
-          cloneRes = spawnSyncImpl(
-            'git',
-            ['clone', '--depth', '1', repoUrl, repoDir],
-            { encoding: 'utf8', timeout: 60000 }
-          );
-        }
       } else {
         cloneRes = spawnSyncImpl(
           'git',
@@ -52,17 +44,10 @@ export function syncRepoCache(parsedSpec, config, { spawnSyncImpl = spawnSync, s
           ['fetch', 'origin', parsedSpec.base_branch, '--depth', '1'],
           { cwd: repoDir, encoding: 'utf8', timeout: 30000 }
         );
-        if (fetchRes.status !== 0) {
-          fetchRes = spawnSyncImpl(
-            'git',
-            ['fetch', 'origin', '--depth', '1'],
-            { cwd: repoDir, encoding: 'utf8', timeout: 30000 }
-          );
-        }
       } else {
         fetchRes = spawnSyncImpl(
           'git',
-          ['fetch', 'origin', '--depth', '1'],
+          ['fetch', 'origin', 'HEAD', '--depth', '1'],
           { cwd: repoDir, encoding: 'utf8', timeout: 30000 }
         );
       }

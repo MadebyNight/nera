@@ -15,6 +15,7 @@ services:
       - MAGPIE_WEB_URL=${MAGPIE_WEB_URL:-https://magpie.example.com}
     volumes:
       - /run/nera-magpie/config:/config
+      - /var/lib/nera-magpie/gateway-conversations:/config/magpie/gateway-conversations
     tmpfs:
       - /config/cache:rw,exec,nosuid,nodev,size=512m,uid=65532,gid=65532
     networks:

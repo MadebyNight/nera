@@ -6,9 +6,9 @@ Requires=docker.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-WorkingDirectory=/opt/nera
-ExecStart=/opt/nera/gateway/start-magpie.sh
-ExecStop=/opt/nera/gateway/stop-magpie.sh
+WorkingDirectory=/opt/agent-memory
+ExecStart=/opt/agent-memory/gateway/start-magpie.sh
+ExecStop=/opt/agent-memory/gateway/stop-magpie.sh
 
 [Install]
 WantedBy=multi-user.target

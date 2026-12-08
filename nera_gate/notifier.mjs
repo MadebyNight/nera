@@ -104,16 +104,23 @@ export async function notifyGateOutcome({
       .filter((n) => n && !n.startsWith('gate:') && n !== 'ready-for-dev');
     existingLabels.push(feedback.targetLabel);
 
-    await fetchImpl(issueApi, {
-      method: 'PATCH',
-      headers,
-      body: JSON.stringify({ labels: existingLabels })
-    });
-    await fetchImpl(`${issueApi}/comments`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ body: feedback.comment })
-    });
+    // Post the comment before removing the pending label. A failed write stays discoverable.
+    const digest = (await import('node:crypto')).createHash('sha256').update(issue.body || '').digest('hex').slice(0,20);
+    const marker='<!-- nera-gate:'+issue.number+':'+digest+':'+stage+' -->';
+    let next=issueApi+'/comments?per_page=100', exists=false;
+    while (next && !exists) {
+      const page=await fetchImpl(next,{headers,signal:AbortSignal.timeout(15000)});
+      if (!page.ok) throw new Error('Gate comments HTTP '+page.status);
+      const data=await page.json();
+      exists=Array.isArray(data) && data.some(c=>String(c.body).includes(marker));
+      next=page.headers?.get?.('link')?.match(/<([^>]+)>;\s*rel="next"/)?.[1] || null;
+    }
+    if (!exists) {
+      const comment=await fetchImpl(issueApi+'/comments',{method:'POST',headers,signal:AbortSignal.timeout(15000),body:JSON.stringify({body:feedback.comment+'\n\n'+marker})});
+      if (!comment.ok) throw new Error('Gate comment HTTP '+comment.status);
+    }
+    const labels=await fetchImpl(issueApi,{method:'PATCH',headers,signal:AbortSignal.timeout(15000),body:JSON.stringify({labels:existingLabels})});
+    if (!labels.ok) throw new Error('Gate labels HTTP '+labels.status);
   }
 
   let emailSent = false;

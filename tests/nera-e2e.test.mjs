@@ -17,6 +17,133 @@ import { createWatchdog } from '../cloud/watchdog.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
+test('node execution completion precedes memory and mailbox delivery for both device types', async (t) => {
+  const directory = makeTempDir(t);
+  const memoryDir = path.join(directory, 'memory');
+  fs.mkdirSync(memoryDir);
+  const server = createCloudServer({ dbPath: path.join(directory, 'nera.db'), memoryDir, apiToken: 'test-token', nodeSecret: 'node-secret', schedulerIntervalMs: 60000 });
+  const { port } = await server.start(0, '127.0.0.1');
+  t.after(() => server.stop());
+  for (const nodeId of ['WIN-WORK', 'LINUX-NODE']) {
+    const registration = server.store.registerNodeToken({ node_id: nodeId });
+    const daemon = createLocalDaemon({
+      cloudWsUrl: `ws://127.0.0.1:${port}/ws/node`, nodeId, nodeSecret: registration.token, heartbeatIntervalMs: 60000,
+      idleDetector: async () => 0,
+      runnerFactory: (passport, runnerOptions) => ({
+        promise: (async () => {
+          assert.equal(runnerOptions.cloudUrl, `http://127.0.0.1:${port}`);
+          assert.equal(runnerOptions.nodeId, nodeId);
+          await reportClaudeHook(JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash' }), {
+            NERA_CLOUD_URL: runnerOptions.cloudUrl, NERA_API_TOKEN: runnerOptions.apiToken,
+            NERA_NODE_ID: runnerOptions.nodeId, NERA_TASK_ID: passport.task_id, NERA_PASSPORT_ID: passport.id
+          });
+          return { passport_id: passport.id, task_id: passport.task_id, status: 'completed', exit_code: 0, accept_report: 'verified read-only check' };
+        })(), abort() {}
+      })
+    });
+    t.after(() => daemon.stop());
+    daemon.start();
+    const waitFor = async predicate => {
+      const deadline = Date.now() + 3000;
+      while (!predicate()) {
+        if (Date.now() > deadline) throw new Error('node result timed out');
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+    };
+    await waitFor(() => server.getNodesSnapshot().some(node => node.node_id === nodeId));
+    const task = server.store.createTask({ source: 'mailbox', thread_id: `ordering-${nodeId}`, title: 'read-only check', body: 'no changes', priority: 1, target_node: nodeId, status: 'queued' });
+    await server.scheduler.tick();
+    await waitFor(() => server.store.getTaskTrace(task.id).events.some(event => event.module === 'mailbox-inbox'));
+    const trace = server.store.getTaskTrace(task.id);
+    const executionIndex = trace.events.findIndex(event => event.layer === 'execution' && event.event === 'completed');
+    const memoryIndex = trace.events.findIndex(event => event.module === 'memory');
+    const inboxIndex = trace.events.findIndex(event => event.module === 'mailbox-inbox');
+    assert.ok(executionIndex >= 0 && executionIndex < memoryIndex);
+    assert.ok(memoryIndex < inboxIndex);
+    assert.equal(trace.events.at(-1).module, 'mailbox-inbox');
+    assert.equal(trace.task.status, 'done');
+    assert.ok(trace.events.some(event => event.module === 'claude-Bash'));
+    daemon.stop();
+  }
+});
+
+test('runner pins task routing in explicit CLI settings while preserving local settings', async (t) => {
+  const { startPassportRunner } = await import('../local/runner.mjs');
+  const directory = makeTempDir(t);
+  const worktreeDir = path.join(directory, 'worktree');
+  fs.mkdirSync(path.join(worktreeDir, '.claude'), { recursive: true });
+  fs.writeFileSync(path.join(worktreeDir, '.claude/settings.local.json'), JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'http://wrong-gateway', KEEP_SETTING: 'yes' } }));
+  let capturedArgs;
+  let capturedPrompt;
+  const prompt = 'Read-only check\nRun node -v & git --version\nReturn the actual output.';
+  const runner = startPassportRunner({ id: 'routing-test', task_id: 'routing-task', repo_url: 'https://github.com/example/repo.git', model_group: 'group/coding-fast', prompt }, {
+    workspaceRoot: directory, worktreeDir, magpieHost: 'https://nera.example',
+    spawnSyncImpl: () => ({ status: 0 }),
+    spawnImpl: (_command, args) => {
+      capturedArgs = args;
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.stdin = new EventEmitter();
+      child.stdin.end = (text) => { capturedPrompt = text; };
+      setImmediate(() => child.emit('close', 0));
+      return child;
+    }
+  });
+  assert.equal((await runner.promise).status, 'completed');
+  const settings = JSON.parse(fs.readFileSync(path.join(worktreeDir, '.claude/settings.local.json')));
+  assert.equal(settings.env.ANTHROPIC_BASE_URL, 'https://nera.example');
+  assert.equal(settings.env.ANTHROPIC_MODEL, 'group/coding-fast');
+  assert.equal(settings.env.KEEP_SETTING, 'yes');
+  assert.equal(capturedArgs[capturedArgs.indexOf('--settings') + 1], '.claude/settings.local.json');
+  assert.equal(settings.env.ANTHROPIC_API_KEY, undefined);
+  assert.ok(capturedPrompt.startsWith(prompt));
+  assert.ok(!capturedArgs.includes(prompt));
+  const { writeWorktreeHooks } = await import('../local/runner.mjs');
+  writeWorktreeHooks(worktreeDir, String.raw`C:\Users\owner\.nera-node\claude-hooks.mjs`);
+  const windowsSettings = JSON.parse(fs.readFileSync(path.join(worktreeDir, '.claude/settings.local.json')));
+  assert.equal(windowsSettings.hooks.Stop[0].hooks[0].command, 'node "C:/Users/owner/.nera-node/claude-hooks.mjs"');
+  assert.equal(windowsSettings.hooks.PreToolUse[0].matcher, undefined);
+});
+
+test('node telemetry credentials are limited to their own active passport and execution events', async (t) => {
+  const directory = makeTempDir(t);
+  const server = createCloudServer({ dbPath: path.join(directory, 'nera.db'), memoryDir: directory, apiToken: 'master-token', schedulerIntervalMs: 60000 });
+  const { port } = await server.start(0, '127.0.0.1');
+  t.after(() => server.stop());
+  const registration = server.store.registerNodeToken({ node_id: 'hook-node' });
+  const task = server.store.createTask({ source: 'mailbox', title: 'hook test', body: 'read-only', target_node: 'hook-node', status: 'dispatched' });
+  const passport = server.store.createPassport({ task_id: task.id, node_id: 'hook-node', engine: 'claude-p', model_group: 'group/coding-fast', max_duration_sec: 60, max_tokens: 1000, status: 'issued' });
+  const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${registration.token}`, 'X-Nera-Node-Id': 'hook-node' };
+  const payload = { task_id: task.id, passport_id: passport.id, layer: 'execution', module: 'claude-Bash', event: 'tool_call', status: 'running', payload: { hook: 'PreToolUse' } };
+  const post = body => fetch(`http://127.0.0.1:${port}/api/telemetry/ingest`, { method: 'POST', headers, body: JSON.stringify(body) });
+  assert.equal((await post(payload)).status, 204);
+  assert.equal((await post({ ...payload, task_id: 'other-task' })).status, 403);
+  assert.equal((await post({ ...payload, layer: 'gateway' })).status, 403);
+  assert.equal((await post({ ...payload, payload: { total_tokens: 99999 } })).status, 403);
+  assert.equal((await fetch(`http://127.0.0.1:${port}/api/nodes`, { headers })).status, 401);
+  server.store.updatePassportStatus(passport.id, 'revoked');
+  assert.equal((await post(payload)).status, 403);
+  server.store.revokeNode('hook-node');
+  assert.equal((await post(payload)).status, 401);
+  assert.equal(server.store.getTaskTrace(task.id).events.filter(event => event.module === 'claude-Bash').length, 1);
+});
+
+test('hook transport failures can be diagnosed without exposing credentials or failing the tool', async (t) => {
+  const directory = makeTempDir(t);
+  const diagnosticFile = path.join(directory, 'hook-diagnostics.jsonl');
+  await reportClaudeHook(JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash' }), {
+    NERA_TASK_ID: 'diagnostic-task', NERA_PASSPORT_ID: 'diagnostic-passport',
+    NERA_API_TOKEN: 'private-test-token', NERA_HOOK_DIAGNOSTIC_FILE: diagnosticFile
+  }, async () => { throw new DOMException('request timed out', 'TimeoutError'); });
+  const text = fs.readFileSync(diagnosticFile, 'utf8');
+  const result = JSON.parse(text);
+  assert.equal(result.error, 'TimeoutError');
+  assert.equal(result.hook, 'PreToolUse');
+  assert.equal(result.task_id, 'diagnostic-task');
+  assert.ok(!text.includes('private-test-token'));
+});
+
 function makeTempDir(t, prefix = 'nera-e2e-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -78,7 +205,7 @@ test('DoD-1 (Path A): Mailbox send -> SQLite -> Magpie group/nera-brain -> Inbox
   assert.equal(sentMails[0].to, 'owner@example.com');
 });
 
-test('DoD-2 & DoD-3: GitHub Webhook -> WS Passport dispatch -> Telemetry SSE & Topology console', async (t) => {
+test('DoD-2 & DoD-3: GitHub Webhook -> WS Passport dispatch -> Telemetry SSE & Console assets', async (t) => {
   const dir = makeTempDir(t);
   const memDir = path.join(dir, 'memory');
   fs.mkdirSync(memDir, { recursive: true });
@@ -194,14 +321,14 @@ test('DoD-2 & DoD-3: GitHub Webhook -> WS Passport dispatch -> Telemetry SSE & T
   assert.match(sseText, /event: snapshot|event: telemetry/);
   await reader.cancel().catch(() => {});
 
-  // Verify the built-in topology console renders and subscribes to SSE
-  const consoleRes = await fetch(`${baseUrl}/`, {
-    headers: { Authorization: 'Bearer test-token' }
-  });
-  assert.equal(consoleRes.status, 200);
-  const consoleHtml = await consoleRes.text();
-  assert.match(consoleHtml, /1\. 接入/);
-  assert.match(consoleHtml, /new EventSource\('\/api\/console\/stream'\)/);
+  // Verify the monitor actually served by the public route.
+  const monitor = await fetch(baseUrl + '/', { headers: { Authorization: 'Bearer test-token' } });
+  assert.equal(monitor.status, 200);
+  const html = await monitor.text();
+  assert.match(html, /id="mesh-wrap"/);
+  assert.match(html, /href="\/devices"/);
+  assert.match(html, /new EventSource\('\/api\/console\/stream'\)/);
+
 });
 
 test('DoD-4: Concurrency cap (6 workers) and idle-ready group/idle-bg routing', async (t) => {
@@ -275,7 +402,7 @@ test('DoD-4: Concurrency cap (6 workers) and idle-ready group/idle-bg routing', 
 
   // Resolve all 7
   while (deferredResolvers.length) deferredResolvers.shift()();
-  await waitFor(() => server.store.countActivePassportsForNode('CAP-NODE') === 0);
+  await waitFor(() => Array.from({length:6},(_,i)=>server.store.getTask('t_cap_'+(i+1)).status).every(status=>status==='waiting_clarification'));
   await server.scheduler.tick();
   await waitFor(() => deferredResolvers.length > 0);
   while (deferredResolvers.length) deferredResolvers.shift()();
@@ -310,14 +437,15 @@ test('DoD-4: Concurrency cap (6 workers) and idle-ready group/idle-bg routing', 
   await new Promise((r) => setTimeout(r, 100));
 });
 
-test('DoD-5: Token circuit breaker (max_tokens=1000 -> task.abort + 429) & Watchdog rollback', async (t) => {
+test('DoD-5: Cumulative tokens remain statistical, explicit revoke blocks traffic & Watchdog rollback', async (t) => {
   const dir = makeTempDir(t);
   const server = createCloudServer({
     dbPath: path.join(dir, 'nera.db'),
     apiToken: 'test-token',
     nodeSecret: 'node-secret',
     memoryDir: path.join(dir, 'memory'),
-    schedulerIntervalMs: 60000
+    schedulerIntervalMs: 60000,
+    fetchImpl: async () => assert.fail('Unexpected outbound HTTP in token fixture')
   });
   const { port } = await server.start(0, '127.0.0.1');
   t.after(() => server.stop());
@@ -354,11 +482,11 @@ test('DoD-5: Token circuit breaker (max_tokens=1000 -> task.abort + 429) & Watch
   server.store.createTask({
     id: 't_cb',
     source: 'github_issue',
-    title: 'Token limit test',
+    title: 'Token accounting test',
     body: 'Body',
     priority: 1,
     target_node: 'local',
-    status: 'queued'
+    status: 'dispatched'
   });
   const pp = server.store.createPassport({
     id: 'pp_cb_1000',
@@ -400,16 +528,28 @@ test('DoD-5: Token circuit breaker (max_tokens=1000 -> task.abort + 429) & Watch
   });
 
   await new Promise((r) => setTimeout(r, 150));
-  assert.equal(abortedReason, 'max_tokens_exceeded');
-  assert.equal(server.store.getPassport(pp.id).status, 'revoked');
-  assert.equal(server.store.getTask('t_cb').status, 'failed');
+  assert.equal(abortedReason, null);
+  assert.equal(server.store.getPassport(pp.id).status, 'active');
+  assert.equal(server.store.getPassport(pp.id).used_tokens, 1100);
+  assert.equal(server.store.getTask('t_cb').status, 'dispatched');
 
   const req2 = await mw.onRequest({
     headers: { 'x-nera-task-id': 't_cb', 'x-nera-passport-id': pp.id },
     model: 'group/coding-fast'
   });
-  assert.equal(req2.blocked, true);
-  assert.equal(req2.status, 429);
+  assert.equal(req2.blocked, false);
+
+  server.store.updatePassportStatus(pp.id, 'revoked');
+  server.sendToNode('CB-NODE', { type: 'task.abort', passport_id: pp.id, reason: 'fixture_explicit_revoke' });
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(abortedReason, 'fixture_explicit_revoke');
+  assert.equal(server.store.getTask('t_cb').status, 'failed');
+  const req3 = await mw.onRequest({
+    headers: { 'x-nera-task-id': 't_cb', 'x-nera-passport-id': pp.id },
+    model: 'group/coding-fast'
+  });
+  assert.equal(req3.blocked, true);
+  assert.equal(req3.status, 429);
 
   // Watchdog rollback test in an isolated git repo
   const gitDir = makeTempDir(t, 'nera-wd-');
@@ -464,7 +604,8 @@ test('Review fixes: fail-closed auth, schema 400, forged task.result, double-tic
   fs.mkdirSync(memDir, { recursive: true });
 
   // 1. Fail-closed without apiToken
-  const noAuthServer = createCloudServer({ dbPath: path.join(dir, 'noauth.db'), memoryDir: memDir });
+  const noAuthServer = createCloudServer({ dbPath: path.join(dir, 'noauth.db'), memoryDir: memDir, apiToken: '' });
+  t.after(() => noAuthServer.stop().catch(() => {}));
   await assert.rejects(() => noAuthServer.start(0, '127.0.0.1'), /NERA_API_TOKEN/);
   await noAuthServer.stop().catch(() => {});
 
@@ -474,7 +615,8 @@ test('Review fixes: fail-closed auth, schema 400, forged task.result, double-tic
     nodeSecret: 'node-sec',
     githubSecret: 'gh-sec',
     memoryDir: memDir,
-    schedulerIntervalMs: 60000
+    schedulerIntervalMs: 60000,
+    fetchImpl: async () => Response.json({ labels: [] })
   });
   const { port } = await server.start(0, '127.0.0.1');
   t.after(() => server.stop());
@@ -685,7 +827,8 @@ test('Review fixes: fail-closed auth, schema 400, forged task.result, double-tic
   const proxy = createNeraProxy({
     upstreamUrl: `http://127.0.0.1:${magpiePort}`,
     cloudUrl: baseUrl,
-    apiToken: 'sec-tok'
+    apiToken: 'sec-tok',
+    spoolDir: path.join(dir, 'gateway-outbox')
   });
   const { port: proxyPort } = await proxy.start(0, '127.0.0.1');
   t.after(() => proxy.stop());
@@ -718,15 +861,25 @@ test('Review fixes: fail-closed auth, schema 400, forged task.result, double-tic
   assert.equal(pxRes1.status, 200);
   await pxRes1.text();
   await new Promise((r) => setTimeout(r, 120));
-  assert.equal(server.store.getPassport('pp_px').status, 'revoked');
-  assert.equal(server.store.getTask('t_px').status, 'failed');
+  assert.equal(server.store.getPassport('pp_px').status, 'active');
+  assert.equal(server.store.getPassport('pp_px').used_tokens, 1100);
+  assert.equal(server.store.getTask('t_px').status, 'running');
 
   const pxRes2 = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Nera-Passport-Id': 'pp_px', 'X-Nera-Task-Id': 't_px' },
     body: JSON.stringify({ model: 'group/coding-fast', messages: [] })
   });
-  assert.equal(pxRes2.status, 429);
+  assert.equal(pxRes2.status, 200);
+  await pxRes2.text();
+  assert.equal(server.store.getPassport('pp_px').used_tokens, 2200);
+  server.store.updatePassportStatus('pp_px', 'revoked');
+  const pxRes3 = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Nera-Passport-Id': 'pp_px', 'X-Nera-Task-Id': 't_px' },
+    body: JSON.stringify({ model: 'group/coding-fast', messages: [] })
+  });
+  assert.equal(pxRes3.status, 429);
 
   // 9. TOTP 2FA gate test
   const { createTotpGate, base32Encode, generateTotpCode } = await import('../gateway/totp-gate.mjs');
@@ -775,7 +928,35 @@ test('Review fixes: fail-closed auth, schema 400, forged task.result, double-tic
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer sec-tok' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' })
   })).json();
-  assert.deepEqual(mcpTools.result.tools.map((x) => x.name), ['send_to_nera', 'check_nera_inbox']);
+  assert.deepEqual(mcpTools.result.tools.map((x) => x.name), ['send_to_nera', 'check_nera_inbox', 'ack_nera_inbox', 'list_nera_long_tasks', 'get_nera_long_task', 'manage_nera_long_task', 'get_task_artifacts', 'repo_search', 'repo_read', 'get_nera_status']);
+  const statusRpc = await (await fetch(`${baseUrl}/mcp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer sec-tok' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'get_nera_status', arguments: { task_limit: 5 } } })
+  })).json();
+  const statusData = JSON.parse(statusRpc.result.content[0].text);
+  assert.ok(Array.isArray(statusData.nodes));
+  assert.ok(Array.isArray(statusData.recent_tasks));
+
+  // Task abort API: queued/running task can be stopped, non-running task returns 409
+  const sendForAbort = await (await fetch(`${baseUrl}/api/mailbox/send`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer sec-tok' },
+    body: JSON.stringify({ sender: 'user', target_node: 'local', subject: 'Abortable Task', content: 'test' })
+  })).json();
+  const abortOk = await fetch(`${baseUrl}/api/tasks/${encodeURIComponent(sendForAbort.task_id)}/abort`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer sec-tok' }
+  });
+  assert.equal(abortOk.status, 200);
+  const abortBody = await abortOk.json();
+  assert.equal(abortBody.ok, true);
+  assert.equal(abortBody.status, 'failed');
+  const abortAgain = await fetch(`${baseUrl}/api/tasks/${encodeURIComponent(sendForAbort.task_id)}/abort`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer sec-tok' }
+  });
+  assert.equal(abortAgain.status, 409);
 
   // 11. Chinese GitHub Issue labels & console root HTML
   const chPayload = JSON.stringify({
@@ -869,7 +1050,10 @@ test('MCP send_to_nera defaults to local-first when online and falls back to clo
   assert.equal(resOffline.status, 200);
   const bodyOffline = await resOffline.json();
   const receiptOffline = JSON.parse(bodyOffline.result.content[0].text);
-  assert.equal(receiptOffline.assigned_node, 'cloud');
+  assert.ok(['pending-local-node', 'cloud'].includes(receiptOffline.assigned_node));
+  await new Promise(r => setTimeout(r, 30));
+  const assignedPp = server.store.db.prepare('SELECT node_id FROM passports WHERE task_id=? ORDER BY rowid DESC LIMIT 1').get(receiptOffline.task_id);
+  assert.equal(assignedPp?.node_id, 'cloud');
 
   // Nodes provisioning & management API
   const provRes = await fetch(`http://127.0.0.1:${port}/api/nodes/provision`, {
@@ -882,13 +1066,46 @@ test('MCP send_to_nera defaults to local-first when online and falls back to clo
   assert.equal(prov.node_id, 'WIN-TEST');
   assert.match(prov.bat_content, /FolderBrowserDialog/);
   assert.match(prov.command_content, /choose folder/);
+  assert.match(prov.agent_prompt, /install\.ps1/);
 
   const nodesPage = await fetch(`http://127.0.0.1:${port}/nodes`, {
     headers: { Authorization: 'Bearer mcp-auto-tok' }
   });
   assert.equal(nodesPage.status, 200);
   const nodesHtml = await nodesPage.text();
-  assert.match(nodesHtml, /Nera 集群设备接入与管理/);
+  assert.match(nodesHtml, /id="devices-view"/);
+  assert.equal(new URL(nodesPage.url).searchParams.get('view'), 'devices');
+  assert.match(nodesHtml, /生成 Agent 接入提示词/);
+
+  const devicesPathRes = await fetch(`http://127.0.0.1:${port}/devices`, {
+    headers: { Authorization: 'Bearer mcp-auto-tok', 'Accept-Encoding': 'gzip' }
+  });
+  assert.equal(devicesPathRes.status, 200);
+  const devicesPathHtml = await devicesPathRes.text();
+  assert.match(devicesPathHtml, /id="devices-view"/);
+  assert.match(devicesPathHtml, /id="tasks-view" hidden/);
+
+  const badWeightRes = await fetch(`http://127.0.0.1:${port}/api/nodes/WIN-TEST`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer mcp-auto-tok' },
+    body: JSON.stringify({ weight: 11 })
+  });
+  assert.equal(badWeightRes.status, 400);
+
+  const patchWeightRes = await fetch(`http://127.0.0.1:${port}/api/nodes/WIN-TEST`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer mcp-auto-tok' },
+    body: JSON.stringify({ weight: 9 })
+  });
+  assert.equal(patchWeightRes.status, 200);
+  const patchWeightBody = await patchWeightRes.json();
+  assert.equal(patchWeightBody.weight, 9);
+
+  const listAfterWeight = await fetch(`http://127.0.0.1:${port}/api/nodes`, {
+    headers: { Authorization: 'Bearer mcp-auto-tok' }
+  });
+  const listAfterWeightBody = await listAfterWeight.json();
+  assert.equal(listAfterWeightBody.nodes.find((n) => n.node_id === 'WIN-TEST'), undefined);
 
   const delRes = await fetch(`http://127.0.0.1:${port}/api/nodes/WIN-TEST`, {
     method: 'DELETE',
@@ -922,4 +1139,36 @@ test('MCP send_to_nera defaults to local-first when online and falls back to clo
     { GITHUB_APP_ID: '5956632', GITHUB_APP_INSTALLATION_ID: '186586785', GITHUB_APP_PRIVATE_KEY: pem }
   );
   assert.equal(appTok, 'ghs_test_app_tok');
+
+  // Node weight priority routing (0-10, higher weight preferred first)
+  const { createScheduler } = await import('../cloud/scheduler.mjs');
+  const dispatchedTo = [];
+  let queuedReturned = false;
+  const fakeTask = { status:'queued', id: 't_weight_1', title: 'Weight Test', body: 'hi', priority: 1, is_long_running: 0, target_node: 'local', source: 'mailbox' };
+  const fakeStore = {
+    listQueuedTasks: (target) => { if (target !== 'local' || queuedReturned) return []; queuedReturned = true; return [fakeTask]; },
+    listRegisteredNodes: () => [
+      { node_id: 'NODE-LOW', weight: 2 },
+      { node_id: 'NODE-HIGH', weight: 9 }
+    ],
+    countActivePassportsForNode: (id) => (id === 'NODE-HIGH' ? 1 : 0),
+    createPassport: (p) => ({ id: 'pp_w1', ...p }),
+    updateTask: () => {},
+    updateTaskStatus: () => {},
+    getTask: () => fakeTask,
+    appendTelemetry: () => {},
+    listExpiredRunningPassports: () => []
+  };
+  const weightSched = createScheduler({
+    store: fakeStore,
+    getNodes: () => [
+      { node_id: 'NODE-LOW', node_type: 'local', online: true, last_seen: Date.now(), active_workers: 0, max_workers: 6 },
+      { node_id: 'NODE-HIGH', node_type: 'local', online: true, last_seen: Date.now(), active_workers: 1, max_workers: 6 }
+    ],
+    sendToNode: (nodeId) => { dispatchedTo.push(nodeId); return true; },
+    lightWorker: { runTask: async () => {} },
+    getGithubToken: async () => ''
+  });
+  await weightSched.tick();
+  assert.deepEqual(dispatchedTo, ['NODE-HIGH']);
 });

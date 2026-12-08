@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import lockfile from 'proper-lockfile';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,7 +22,9 @@ function loadState(stateFile) {
 
 function saveState(stateFile, state) {
   fs.mkdirSync(path.dirname(stateFile), { recursive: true });
-  fs.writeFileSync(stateFile, JSON.stringify(state, null, 2));
+  const temp=stateFile+'.'+crypto.randomUUID()+'.tmp';
+  fs.writeFileSync(temp, JSON.stringify(state, null, 2));
+  fs.renameSync(temp,stateFile);
 }
 
 export function createGateRunner(options = {}) {
@@ -32,14 +36,30 @@ export function createGateRunner(options = {}) {
   const store = options.store || null;
   const skipGit = Boolean(options.skipGit);
 
+  const inFlight=new Map();
   async function processIssue(issue) {
+    const key=String(issue.number)+':'+String(issue.body || '')+':'+String(issue.research_context || '')+':'+String(issue.research_attempts ?? issue.auto_research_attempts ?? 0);
+    if (inFlight.has(key)) return inFlight.get(key);
+    const run=(async()=>{
+      fs.mkdirSync(path.dirname(config.stateFile),{recursive:true});
+      const unlock=await lockfile.lock(config.stateFile,{realpath:false,retries:{retries:120,minTimeout:30,maxTimeout:1000},stale:180000});
+      try { return await audit(issue); } finally { await unlock(); }
+    })().finally(()=>inFlight.delete(key));
+    inFlight.set(key,run);
+    return run;
+  }
+
+  async function audit(issue) {
     const issueNum = Number(issue.number);
     const normalizedBody = String(issue.body || '').replace(/\r\n/g, '\n').trim();
     const rawHash = crypto.createHash('sha256').update(normalizedBody).digest('hex');
+    const researchHash = crypto.createHash('sha256').update(String(issue.research_context || '')).digest('hex');
+    const researchAttempts = issue.research_attempts ?? issue.auto_research_attempts ?? 0;
 
     const state = loadState(config.stateFile);
-    if (state.issues[issueNum]?.last_audited_hash === rawHash) {
-      return { skipped: true, reason: 'unchanged_content_hash', issue_number: issueNum };
+    if (state.issues[issueNum]?.last_audited_hash === rawHash && state.issues[issueNum]?.research_hash === researchHash
+      && (state.issues[issueNum]?.research_attempts ?? 0) === researchAttempts) {
+      return { ...state.issues[issueNum], skipped: true, reason: 'unchanged_content_hash', issue_number: issueNum };
     }
 
     let parsedSpec = null;
@@ -68,12 +88,12 @@ export function createGateRunner(options = {}) {
           openspecBin: config.openspecBin,
           spawnSyncImpl
         });
+        if (l1Result.unavailable) return {stage:'upstream_unavailable',reason:l1Result.raw_output,retryable:true,issue_number:issueNum};
         if (!l1Result.passed) {
           stage = 'l1_failed';
         }
       } catch (err) {
-        stage = 'l1_failed';
-        l1Result = { passed: false, raw_output: err?.message || String(err) };
+        return {stage:'upstream_unavailable',reason:err?.message || String(err),retryable:true,issue_number:issueNum};
       } finally {
         cleanupTempWorkspace(l1WorkspaceDir);
       }
@@ -81,9 +101,19 @@ export function createGateRunner(options = {}) {
       // L2: read-only target repo clone/fetch + architecture audit
       if (stage !== 'l1_failed') {
         let l2Passport = null;
-        const l2TaskId = `gate_${String(config.neraTasksRepo || 'MadebyNight/nera-tasks').replace('/', '_')}_${issueNum}`;
+        const l2TaskId = issue.gate_task_id || `gate_${String(config.neraTasksRepo || 'MadebyNight/nera-tasks').replace('/', '_')}_${issueNum}`;
         try {
           repoDir = syncRepoCache(parsedSpec, config, { spawnSyncImpl, skipGit });
+          if (!skipGit) {
+            const run=spawnSyncImpl || spawnSync;
+            const commit=run('git',['rev-parse','HEAD'],{cwd:repoDir,encoding:'utf8'});
+            if (commit.status!==0 || !/^[a-f0-9]{40,64}$/i.test((commit.stdout||'').trim())) throw new Error('Could not determine audited base commit');
+            parsedSpec.base_commit=commit.stdout.trim();
+            if (!parsedSpec.base_branch) {
+              const head=run('git',['symbolic-ref','--short','refs/remotes/origin/HEAD'],{cwd:repoDir,encoding:'utf8'});
+              if (head.status===0) parsedSpec.base_branch=head.stdout.trim().replace(/^origin\//,'');
+            }
+          }
           if (store) {
             l2Passport = store.createPassport({
               task_id: l2TaskId,
@@ -91,7 +121,7 @@ export function createGateRunner(options = {}) {
               engine: 'cloud-light',
               model_group: config.l2Model,
               max_duration_sec: 120,
-              max_tokens: 64000,
+              max_tokens: 0,
               status: 'active'
             });
           }
@@ -99,12 +129,12 @@ export function createGateRunner(options = {}) {
             callModelImpl,
             fetchImpl,
             taskId: l2Passport ? l2TaskId : '',
-            passportId: l2Passport ? l2Passport.id : ''
+            passportId: l2Passport ? l2Passport.id : '',
+            researchContext: issue.research_context || '', research_attempts: researchAttempts
           });
-          stage = l2Result.verdict === 'pass' ? 'passed' : 'l2_rejected';
+          stage = l2Result.verdict === 'pass' ? 'passed' : l2Result.verdict === 'research' ? 'researching' : 'l2_rejected';
         } catch (err) {
-          stage = 'l1_failed';
-          l1Result = { passed: false, raw_output: err?.message || String(err) };
+          return { stage:'upstream_unavailable', reason:err?.message || String(err), issue_number:issueNum, retryable:true };
         } finally {
           if (store && l2Passport) {
             try { store.completePassportIfActive(l2Passport.id, 'completed'); } catch {}
@@ -113,7 +143,7 @@ export function createGateRunner(options = {}) {
       }
     }
 
-    const notifyRes = await notifyGateOutcome({
+    const notifyRes = l2Result?.verdict === 'research' ? { targetLabel: 'gate:pending', emailSent: false } : await notifyGateOutcome({
       issue,
       parsedSpec,
       stage,
@@ -126,7 +156,9 @@ export function createGateRunner(options = {}) {
 
     state.issues[issueNum] = {
       last_audited_hash: rawHash,
+      research_hash: researchHash, research_attempts: researchAttempts, l2Result,
       stage,
+      target_repo:parsedSpec?.target_repo, base_branch:parsedSpec?.base_branch, base_commit:parsedSpec?.base_commit,
       target_label: notifyRes.targetLabel,
       updated_at: Date.now()
     };
@@ -135,6 +167,7 @@ export function createGateRunner(options = {}) {
     return {
       skipped: false,
       issue_number: issueNum,
+      target_repo:parsedSpec?.target_repo, base_branch:parsedSpec?.base_branch, base_commit:parsedSpec?.base_commit,
       stage,
       target_label: notifyRes.targetLabel,
       email_sent: notifyRes.emailSent,
@@ -143,25 +176,20 @@ export function createGateRunner(options = {}) {
     };
   }
 
-  async function pollPendingIssues() {
+  async function pollPendingIssues(onIssue = processIssue) {
     if (!config.githubToken) return [];
-    const [owner, repo] = config.neraTasksRepo.split('/');
-    const res = await fetchImpl(
-      `https://api.github.com/repos/${owner}/${repo}/issues?state=open&labels=gate:pending&per_page=20`,
-      {
-        headers: {
-          Authorization: `Bearer ${config.githubToken}`,
-          Accept: 'application/vnd.github+json',
-          'User-Agent': 'nera-gate'
-        }
-      }
-    );
-    if (!res.ok) return [];
-    const issues = await res.json();
-    const results = [];
-    for (const issue of issues) {
-      results.push(await processIssue(issue));
+    let url='https://api.github.com/repos/'+config.neraTasksRepo+'/issues?state=open&labels=gate:pending&per_page=100';
+    const pending=[];
+    while (url) {
+      const response=await fetchImpl(url,{headers:{Authorization:'Bearer '+config.githubToken,Accept:'application/vnd.github+json','User-Agent':'nera-gate'}});
+      if (!response.ok) throw new Error('Gate polling HTTP '+response.status);
+      const page=await response.json();
+      if (!Array.isArray(page)) throw new Error('Invalid gate polling response');
+      pending.push(...page.filter(issue=>!issue.pull_request));
+      url=response.headers?.get?.('link')?.match(/<([^>]+)>;\s*rel="next"/)?.[1] || null;
     }
+    const results=[];
+    for (const issue of pending) results.push(await onIssue(issue,config.neraTasksRepo));
     return results;
   }
 

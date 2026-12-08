@@ -15,6 +15,221 @@ function readStdin() {
   }
 }
 
+// Recognize ordinary workflow commands without mistaking quoted source text
+// (e.g. rg "npm test" README.md) for a request to execute that workflow.
+function shellCommands(command) {
+  const result = [];
+  let words = [], word = '', quote = '', escaped = false;
+  const endWord = () => { if (word) words.push(word); word = ''; };
+  const endCommand = () => { endWord(); if (words.length) result.push(words); words = []; };
+  for (const character of String(command)) {
+    if (escaped) { word += character; escaped = false; continue; }
+    if (character === '\\' && quote !== "'") { escaped = true; continue; }
+    if (quote) { if (character === quote) quote = ''; else word += character; continue; }
+    if (character === "'" || character === '"') { quote = character; continue; }
+    if (';&|\n()'.includes(character)) { endCommand(); continue; }
+    if (/\s/.test(character)) endWord(); else word += character;
+  }
+  endCommand();
+  return result;
+}
+
+function workflowReason(command, env, depth = 0) {
+  if (depth > 4) return null;
+  for (const original of shellCommands(command)) {
+    const words = [...original];
+    const assignments = () => { while (/^[A-Za-z_][\w]*=/.test(words[0] || '')) words.shift(); };
+    assignments();
+    if (words[0] === 'env') { words.shift(); while (words[0]?.startsWith('-')) words.shift(); assignments(); }
+    if (words[0] === 'timeout') {
+      words.shift();
+      while (words[0]?.startsWith('-')) { const flag = words.shift(); if (['-s','--signal','-k','--kill-after'].includes(flag)) words.shift(); }
+      words.shift(); assignments();
+    }
+    while (['command', 'exec', 'nohup'].includes(words[0])) words.shift();
+    const program = (words.shift() || '').split(/[\\/]/).at(-1).replace(/\.(?:cmd|exe)$/i, '');
+    if (['bash','sh','zsh'].includes(program)) {
+      const code = words.findIndex(word => /^-[a-z]*c[a-z]*$/.test(word));
+      if (code >= 0) { const reason = workflowReason(words[code + 1], env, depth + 1); if (reason) return reason; }
+    }
+    if (['npm','pnpm','yarn','bun','npx'].includes(program)) {
+      const action = words.find(word => !word.startsWith('-')) || '';
+      if (['ci','install','add','update','upgrade','remove','uninstall','rebuild'].includes(action) && env.NERA_SCOPE_ALLOW_INSTALL !== '1') return 'dependency_install';
+      if ((['test','t','vitest','jest','mocha','ava','playwright','cypress'].includes(action)
+        || (['run','run-script','exec','x'].includes(action) && words.some(word => /^(?:test(?::.*)?|vitest|jest|mocha|ava|playwright|cypress)$/.test(word))))
+        && env.NERA_SCOPE_ALLOW_TESTS !== '1') return 'unrequested_tests';
+      if ((action === 'build' || (['run','run-script'].includes(action) && words.includes('build'))) && env.NERA_SCOPE_ALLOW_BUILD !== '1') return 'unrequested_build';
+    }
+    if ((['pytest','vitest','jest','mocha','ava','playwright','cypress'].includes(program)
+      || (program === 'node' && words.some(word => word === '--test' || word.startsWith('--test=')))
+      || (program === 'python' || /^python\d(?:\.\d+)?$/.test(program)) && words.includes('pytest')
+      || (['go','cargo','dotnet'].includes(program) && words[0] === 'test'))
+      && env.NERA_SCOPE_ALLOW_TESTS !== '1') return 'unrequested_tests';
+    if (program === 'git') {
+      const args = [...words];
+      while (args[0]?.startsWith('-')) {
+        const flag = args.shift();
+        if (['-C','-c','--git-dir','--work-tree','--namespace'].includes(flag)) args.shift();
+      }
+      if (['commit','push','merge','rebase','reset','checkout','switch','cherry-pick','revert'].includes(args[0])) return 'repository_write';
+    }
+  }
+  return null;
+}
+
+// Programs whose normal invocation writes or deletes files on disk.
+const WRITE_PROGRAMS = new Set([
+  'rm', 'rmdir', 'unlink', 'shred', 'mv', 'cp', 'tee', 'dd', 'truncate', 'touch',
+  'mkdir', 'chmod', 'chown', 'chgrp', 'ln', 'install', 'mkfifo', 'mknod', 'rsync', 'patch'
+]);
+
+// Heredoc bodies are data, not commands; drop them before any shell scan so a
+// quoted document can never be mistaken for an executed write.
+function stripHeredocBodies(command) {
+  const lines = String(command).split('\n');
+  const kept = [];
+  for (let i = 0; i < lines.length; i++) {
+    kept.push(lines[i]);
+    const match = lines[i].match(/<<-?\s*(['"]?)([A-Za-z_][\w.-]*)\1/);
+    if (!match) continue;
+    const delimiter = match[2];
+    while (++i < lines.length && lines[i].trim() !== delimiter) { /* skip body */ }
+  }
+  return kept.join('\n');
+}
+
+// One quote-aware pass that keeps redirect targets separate from arguments.
+function scanShellWrites(command) {
+  const segments = [{ words: [], writes: [] }];
+  const current = () => segments[segments.length - 1];
+  let word = '', quote = '', escaped = false, pendingWrite = false;
+  const endWord = () => {
+    if (!word) return;
+    if (pendingWrite) { current().writes.push(word); pendingWrite = false; }
+    else current().words.push(word);
+    word = '';
+  };
+  const endSegment = () => { endWord(); pendingWrite = false; if (current().words.length || current().writes.length) segments.push({ words: [], writes: [] }); };
+  for (const character of String(command)) {
+    if (escaped) { word += character; escaped = false; continue; }
+    if (character === '\\' && quote !== "'") { escaped = true; continue; }
+    if (quote) { if (character === quote) quote = ''; else word += character; continue; }
+    if (character === "'" || character === '"') { endWord(); quote = character; continue; }
+    if (character === '>') {
+      endWord();
+      pendingWrite = true;
+      continue;
+    }
+    if (character === '&' && pendingWrite) { pendingWrite = false; continue; } // fd duplication: >&1
+    if (character === '|' && pendingWrite) continue; // >| is a clobbering write
+    if (';&|\n()`'.includes(character)) { endSegment(); continue; }
+    if (/\s/.test(character)) { endWord(); continue; }
+    word += character;
+  }
+  endSegment();
+  return segments;
+}
+
+function allowsReportTarget(target, env) {
+  let reports = [];
+  try { reports = JSON.parse(env.NERA_SCOPE_REPORT_PATHS || '[]'); } catch {}
+  if (!Array.isArray(reports) || !reports.length) return false;
+  const normalize = value => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
+  const resolved = normalize(target);
+  return reports.some(report => typeof report === 'string' && normalize(report) === resolved);
+}
+
+const DEV_SINKS = new Set(['/dev/null', '/dev/stdout', '/dev/stderr', '/dev/tty']);
+
+// Read-only tasks may inspect the workspace, never mutate it through a shell.
+function shellWriteReason(command, env, depth = 0) {
+  if (depth > 4) return null;
+  for (const segment of scanShellWrites(stripHeredocBodies(command))) {
+    for (const target of segment.writes) {
+      if (DEV_SINKS.has(target)) continue;
+      if (allowsReportTarget(target, env)) continue;
+      return 'file_write_redirect';
+    }
+    const words = [...segment.words];
+    const assignments = () => { while (/^[A-Za-z_][\w]*=/.test(words[0] || '')) words.shift(); };
+    assignments();
+    if (words[0] === 'env') { words.shift(); while (words[0]?.startsWith('-')) words.shift(); assignments(); }
+    if (words[0] === 'timeout') {
+      words.shift();
+      while (words[0]?.startsWith('-')) { const flag = words.shift(); if (['-s','--signal','-k','--kill-after'].includes(flag)) words.shift(); }
+      words.shift(); assignments();
+    }
+    while (['command', 'exec', 'nohup'].includes(words[0])) words.shift();
+    const program = (words.shift() || '').split(/[\\/]/).at(-1).replace(/\.(?:cmd|exe)$/i, '');
+    if (!program) continue;
+    if (['bash','sh','zsh','dash'].includes(program)) {
+      const code = words.findIndex(word => /^-[a-z]*c[a-z]*$/.test(word));
+      if (code >= 0) { const reason = shellWriteReason(words[code + 1], env, depth + 1); if (reason) return reason; }
+      continue;
+    }
+    if (WRITE_PROGRAMS.has(program)) return 'destructive_command';
+    if (program === 'sed' && words.some(word => /^-[a-zA-Z]*i/.test(word) || word === '--in-place' || word.startsWith('--in-place='))) return 'destructive_command';
+    if (program === 'perl' && words.some(word => /^-[a-zA-Z]*i/.test(word))) return 'destructive_command';
+    if (program === 'find') {
+      if (words.includes('-delete')) return 'destructive_command';
+      for (let i = 0; i < words.length; i++) {
+        if (!['-exec','-execdir','-ok','-okdir'].includes(words[i])) continue;
+        const inner = (words[i + 1] || '').split(/[\\/]/).at(-1).replace(/\.(?:cmd|exe)$/i, '');
+        if (WRITE_PROGRAMS.has(inner) || ['sed','perl','bash','sh','zsh'].includes(inner)) return 'destructive_command';
+      }
+    }
+    if (['curl','wget'].includes(program) && words.some(word => /^(?:-o|--output|-O)$/.test(word))) return 'destructive_command';
+    if (program === 'git') {
+      const args = [...words];
+      while (args[0]?.startsWith('-')) {
+        const flag = args.shift();
+        if (['-C','-c','--git-dir','--work-tree','--namespace'].includes(flag)) args.shift();
+      }
+      // Dry-run and listing forms never touch the worktree or the stash.
+      if (args[0] === 'clean' && args.some(arg => arg === '-n' || arg === '--dry-run')) continue;
+      if (args[0] === 'stash' && ['list','show'].includes(args[1])) continue;
+      if (['clean','rm','mv','restore','stash','apply','am'].includes(args[0])) return 'destructive_command';
+    }
+  }
+  return null;
+}
+
+export function taskScopeDenial(hookData, env = process.env) {
+  if (env.NERA_TASK_SCOPE !== 'read_only') return null;
+  if (['Edit','Write','NotebookEdit'].includes(hookData.tool_name)) {
+    let reports = [];
+    try { reports = JSON.parse(env.NERA_SCOPE_REPORT_PATHS || '[]'); } catch {}
+    const target = hookData.tool_input?.file_path || hookData.tool_input?.notebook_path;
+    const normalize = value => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
+    if (target && reports.some(report => normalize(report) === normalize(target))) return null;
+    return 'file_write';
+  }
+  if (hookData.tool_name === 'Bash') {
+    const command = hookData.tool_input?.command || '';
+    return workflowReason(command, env) || shellWriteReason(command, env);
+  }
+  return null;
+}
+
+export function takeSupervisionGuidance(hookData, env = process.env) {
+  if (!['PreToolUse', 'PostToolUse', 'Stop'].includes(hookData.hook_event_name)) return [];
+  if (!env.NERA_SUPERVISION_DIR) return [];
+  const messages = [];
+  try {
+    for (const name of fs.readdirSync(env.NERA_SUPERVISION_DIR).filter(name => /^[a-f0-9-]{36}\.json$/i.test(name)).sort()) {
+      const file = path.join(env.NERA_SUPERVISION_DIR, name);
+      if (fs.existsSync(file + '.applied')) continue;
+      const item = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (item.passport_id !== env.NERA_PASSPORT_ID || item.task_id !== env.NERA_TASK_ID
+        || item.id + '.json' !== name || typeof item.instruction !== 'string') continue;
+      try { fs.writeFileSync(file + '.applied', JSON.stringify({ at: Date.now(), hook: hookData.hook_event_name }), { flag: 'wx', mode: 0o600 }); }
+      catch { continue; }
+      messages.push({ id: item.id, instruction: item.instruction.slice(0, 6000) });
+    }
+  } catch {}
+  return messages;
+}
+
 export async function reportClaudeHook(rawInput = readStdin(), env = process.env, fetchImpl = globalThis.fetch) {
   const cloudUrl = (env.NERA_CLOUD_URL || 'http://127.0.0.1:8787').replace(/\/$/, '');
   const apiToken = env.NERA_API_TOKEN || '';
@@ -34,6 +249,9 @@ export async function reportClaudeHook(rawInput = readStdin(), env = process.env
   const toolName = hookData.tool_name || hookData.subagent_type || 'claude-code';
   let event = 'tool_call';
   let status = 'running';
+  const scopeReason = hookName === 'PreToolUse' ? taskScopeDenial(hookData, env) : null;
+  const guidance = takeSupervisionGuidance({ ...hookData, hook_event_name: hookName }, env);
+  const feedback = guidance.map(item => '[Nera 监督纠偏 ' + item.id + ']\n' + item.instruction).join('\n\n');
 
   if (hookName === 'SubagentStart') {
     event = 'activated';
@@ -44,12 +262,23 @@ export async function reportClaudeHook(rawInput = readStdin(), env = process.env
     event = 'completed';
     status = 'idle';
   }
+  if (scopeReason) event = 'scope_redirected';
+  else if (guidance.length) { event = 'supervision_applied'; status = 'running'; }
+  if (scopeReason && hookData.tool_use_id && env.NERA_SCOPE_EVENTS_FILE) {
+    try {
+      fs.appendFileSync(env.NERA_SCOPE_EVENTS_FILE, JSON.stringify({ tool_use_id: hookData.tool_use_id, tool_name: toolName, scope_reason: scopeReason }) + '\n');
+    } catch { /* The rejection still applies; runner will not assume provenance. */ }
+  }
 
   const headers = { 'Content-Type': 'application/json' };
   if (apiToken) headers.Authorization = `Bearer ${apiToken}`;
+  if (env.NERA_NODE_ID) headers['X-Nera-Node-Id'] = env.NERA_NODE_ID;
 
+  const startedAt = Date.now();
+  let responseStatus = null;
+  let failure = '';
   try {
-    await fetchImpl(`${cloudUrl}/api/telemetry/ingest`, {
+    const response = await fetchImpl(`${cloudUrl}/api/telemetry/ingest`, {
       method: 'POST',
       headers,
       body: JSON.stringify({
@@ -59,15 +288,38 @@ export async function reportClaudeHook(rawInput = readStdin(), env = process.env
         module: `claude-${toolName}`,
         event,
         status,
-        payload: { hook: hookName, tool_name: hookData.tool_name || null }
+        payload: { hook: hookName, tool_name: hookData.tool_name || null,
+          ...(hookData.tool_use_id ? { tool_use_id: hookData.tool_use_id } : {}),
+          ...(scopeReason ? { scope_reason: scopeReason } : {}),
+          ...(guidance.length ? { supervision_ids: guidance.map(item => item.id) } : {}),
+          ...(hookData.tool_input ? { tool_summary: JSON.stringify(hookData.tool_input).slice(0, 800) } : {}) }
       }),
-      signal: AbortSignal.timeout(2000)
+      signal: AbortSignal.timeout(1800)
     });
-  } catch {
-    // Silent failure (2s timeout) — never block Claude Code
+    responseStatus = response?.status ?? null;
+  } catch (error) {
+    failure = error?.name || 'request_failed';
+    // Silent failure (under 2s) — never block Claude Code indefinitely
+  } finally {
+    if (env.NERA_HOOK_DIAGNOSTIC_FILE) {
+      try {
+        fs.appendFileSync(env.NERA_HOOK_DIAGNOSTIC_FILE, JSON.stringify({ task_id: taskId, hook: hookName, status: responseStatus, error: failure, duration_ms: Date.now() - startedAt }) + '\n');
+      } catch {}
+    }
+  }
+  if (scopeReason) return {
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse', permissionDecision: 'deny',
+      permissionDecisionReason: `Nera read-only task scope (${scopeReason}): this action was not requested. Do not retry it through another tool or wrapper. Continue the requested inspection using existing source and evidence, then deliver the answer. Report unavailable verification as unverified; do not repair the environment.`,
+      ...(feedback ? { additionalContext: feedback } : {})
+    }
+  };
+  if (feedback) {
+    if (hookName === 'Stop') return { decision: 'block', reason: feedback };
+    return { hookSpecificOutput: { hookEventName: hookName, additionalContext: feedback } };
   }
 }
 
 if (isDirectEntry(import.meta.url)) {
-  reportClaudeHook().catch(() => {});
+  reportClaudeHook().then(output => { if (output) process.stdout.write(JSON.stringify(output)); }).catch(() => {});
 }

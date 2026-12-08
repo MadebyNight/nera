@@ -118,10 +118,23 @@ test('Stage 3: gate_l2 assembles bounded context, catches constitution violation
     }
   });
   assert.equal(calls, 2);
-  assert.equal(rejectRes.verdict, 'reject');
+  assert.equal(rejectRes.verdict, 'ask_human');
   assert.deepEqual(rejectRes.constitution_violations, ['不得记录明文密码']);
 
   assert.throws(() => validateL2Output({ verdict: 'pass', summary: 'ok', constitution_violations: 'bad' }));
+});
+
+test('L2 trusts Nera verdict over optional diagnostics and caps autonomous research at three rounds', () => {
+  const evidence = { summary: 'Nera reviewed the evidence', constitution_violations: ['Known issue'],
+    codebase_conflicts: ['Needs attention'], product_questions: ['Choose a default'] };
+  assert.equal(validateL2Output({ ...evidence, verdict: 'pass' }).verdict, 'pass');
+  assert.equal(validateL2Output({ summary: 'Ready', verdict: 'pass' }).verdict, 'pass');
+  const research = { ...evidence, verdict: 'research', research_brief: 'Read handler.mjs callsites and report exact file/line evidence.' };
+  assert.equal(validateL2Output(research, { research_attempts: 2 }).verdict, 'research');
+  assert.equal(validateL2Output(research, { research_attempts: 3 }).verdict, 'ask_human');
+  assert.throws(() => validateL2Output({ ...research, research_brief: '  ' }), /research_brief/);
+  assert.equal(validateL2Output({ ...evidence, verdict: 'ask_human' }).verdict, 'ask_human');
+  assert.equal(validateL2Output({ ...evidence, verdict: 'reject' }).verdict, 'ask_human');
 });
 
 test('Stage 4: full gate lifecycle (L1 reject -> L2 reject -> pass) + label swap, SMTP email & hash dedup', async (t) => {
@@ -185,7 +198,7 @@ test('Stage 4: full gate lifecycle (L1 reject -> L2 reject -> pass) + label swap
   assert.equal(res1.target_label, 'gate:needs-fix');
   assert.equal(res1.email_sent, true);
   assert.match(emails[0].subject, /^\[Nera-Gate-L1 #99\]/);
-  assert.deepEqual(ghCalls[0].body.labels, ['P1', 'gate:needs-fix']);
+  assert.deepEqual(ghCalls.find(call=>call.method==='PATCH').body.labels, ['P1', 'gate:needs-fix']);
 
   // 2. Identical body -> skipped by content_hash idempotency
   const dup = await runner.processIssue({ number: 99, title: '登录限流', labels: [{ name: 'gate:pending' }], body: VALID_ISSUE_BODY });
@@ -221,24 +234,24 @@ test('SMTP mail-bridge preserves +nera alias, Nera Gate From header & exact subj
   const { createMailBridge } = await import('../cloud/mail-bridge.mjs');
   const sent = [];
   const bridge = createMailBridge({
-    smtpHost: 'smtp.example.com',
+    smtpHost: 'smtp.gmail.com',
     smtpPort: 587,
-    smtpUser: 'you@example.com',
+    smtpUser: 'owner@gmail.com',
     smtpPass: 'app-pass',
-    fromAddr: 'you@example.com',
-    fromHeader: 'Nera Gate <you@example.com>',
+    fromAddr: 'owner@gmail.com',
+    fromHeader: 'Nera Gate <owner@gmail.com>',
     transport: async (mail) => sent.push(mail)
   });
   await bridge.sendReply({
-    to: 'you+nera@example.com',
+    to: 'owner+nera@gmail.com',
     subject: '[Nera-Gate-L1 #0] SMTP 连通性测试',
     content: 'test',
     preserveSubject: true
   });
   assert.equal(sent.length, 1);
-  assert.equal(sent[0].envelopeFrom, 'you@example.com');
-  assert.equal(sent[0].from, 'Nera Gate <you@example.com>');
-  assert.equal(sent[0].to, 'you+nera@example.com');
+  assert.equal(sent[0].envelopeFrom, 'owner@gmail.com');
+  assert.equal(sent[0].from, 'Nera Gate <owner@gmail.com>');
+  assert.equal(sent[0].to, 'owner+nera@gmail.com');
   assert.equal(sent[0].subject, '[Nera-Gate-L1 #0] SMTP 连通性测试');
 });
 
@@ -276,11 +289,9 @@ test('Stage 5: zero-intrusion target repo (no openspec/no constitution), master 
     labels: [{ name: 'gate:pending' }],
     body: VALID_ISSUE_BODY.replace('MadebyNight/demo-app', 'MadebyNight/missing-repo')
   });
-  assert.equal(cloneErrRes.stage, 'l1_failed');
-  assert.equal(cloneErrRes.target_label, 'gate:needs-fix');
-  assert.equal(cloneErrRes.email_sent, true);
-  assert.match(cloneErrRes.l1Result.raw_output, /git clone failed/);
-  assert.match(emails[0].subject, /^\[Nera-Gate-L1 #101\]/);
+  assert.equal(cloneErrRes.stage,'upstream_unavailable');
+  assert.equal(cloneErrRes.retryable,true);
+  assert.equal(emails.length,0);
 
   // 2. Target repo WITHOUT openspec/ and WITHOUT constitution.md + default branch master (no base_branch in nera-meta)
   const bareTarget = makeMockRepo(t, { withConstitution: false });
@@ -339,7 +350,7 @@ test('Stage 5: zero-intrusion target repo (no openspec/no constitution), master 
 
 test('Stage 6: parser keeps ## ADDED/MODIFIED/REMOVED/RENAMED Requirements inside Spec Delta', () => {
   const stdBody = `<!-- nera-meta
-target_repo: MadebyNight/nera
+target_repo: MadebyNight/agent-memory
 -->
 
 ## Proposal
@@ -383,7 +394,15 @@ test('Stage 7: pure GitHub Issue routing detection, credential guard & direct cl
   await assert.rejects(
     () => executeGithubIssueTask(
       { id: 't_no_cred', title: '创建 Issue', body: '在 MadebyNight/nera-tasks 开一个 issue' },
-      { getGithubToken: async () => '', magpieUrl: 'http://127.0.0.1:3425', passport: { id: 'pp_1', model_group: 'group/nera-brain' } }
+      {
+        getGithubToken: async () => '',
+        magpieUrl: 'http://model.fixture',
+        passport: { id: 'pp_1', model_group: 'group/nera-brain' },
+        fetchImpl: async (url) => {
+          assert.ok(url.endsWith('/v1/chat/completions'));
+          return Response.json({ choices: [{ finish_reason: 'stop', message: { content: '[{"action":"create_issue","title":"凭据检查"}]' } }] });
+        }
+      }
     ),
     /missing_github_credentials/
   );
@@ -414,4 +433,59 @@ test('Stage 7: pure GitHub Issue routing detection, credential guard & direct cl
   assert.equal(calls.length, 2);
   assert.match(calls[1].url, /\/repos\/MadebyNight\/nera-tasks\/issues\/4\/labels$/);
   assert.deepEqual(calls[1].body, { labels: ['ready-for-dev'] });
+});
+
+test('Stage 8: CLOUD-WORKER fallback priority, 30s disconnect grace, target_node=local guard & idle exemption', async (t) => {
+  const { NeraStore } = await import('../cloud/db.mjs');
+  const { createScheduler } = await import('../cloud/scheduler.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nera-cw-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new NeraStore(path.join(dir, 'test.db'));
+  t.after(() => store.close());
+
+  let fakeNow = 1000000;
+  let nodes = [
+    { node_id: 'MAC-MAIN', node_type: 'local', online: true, active_workers: 0, max_workers: 6, last_seen: fakeNow, is_idle_ready: false, idle_seconds: 10 },
+    { node_id: 'CLOUD-WORKER', node_type: 'cloud-worker', online: true, active_workers: 0, max_workers: 1, last_seen: fakeNow, is_idle_ready: false, idle_seconds: 0 }
+  ];
+  const dispatches = [];
+  const scheduler = createScheduler({
+    store,
+    lightWorker: { runTask: async () => {} },
+    getNodes: () => nodes,
+    sendToNode: (nodeId, msg) => { dispatches.push({ nodeId, taskId: msg.passport.task_id }); return true; },
+    nowFn: () => fakeNow,
+    cloudFallbackGraceMs: 30000
+  });
+
+  // 1. local online & idle -> auto task goes ONLY to MAC-MAIN, never CLOUD-WORKER
+  const t1 = store.createTask({ source: 'mailbox', title: 'Task 1', body: 'code', priority: 1, target_node: 'auto', status: 'queued' });
+  await scheduler.tick();
+  assert.equal(dispatches.length, 1);
+  assert.equal(dispatches[0].nodeId, 'MAC-MAIN');
+  assert.equal(dispatches[0].taskId, t1.id);
+
+  // 2. local disconnected < 30s -> auto task stays queued, not grabbed by CLOUD-WORKER
+  nodes[0].online = false;
+  nodes[0].offline_since = fakeNow;
+  fakeNow += 15000; // +15s (< 30s grace)
+  nodes[1].last_seen = fakeNow;
+  const t2 = store.createTask({ source: 'mailbox', title: 'Task 2', body: 'code', priority: 2, is_long_running: 1, target_node: 'auto', status: 'queued' });
+  await scheduler.tick();
+  assert.equal(dispatches.length, 1);
+  assert.equal(store.getTask(t2.id).status, 'queued');
+
+  // 3. local offline >= 30s -> auto P2/long_running task routes to CLOUD-WORKER (exempt from 900s idle check)
+  fakeNow += 16000; // total +31s (>= 30s grace)
+  nodes[1].last_seen = fakeNow;
+  await scheduler.tick();
+  assert.equal(dispatches.length, 2);
+  assert.equal(dispatches[1].nodeId, 'CLOUD-WORKER');
+  assert.equal(dispatches[1].taskId, t2.id);
+
+  // 4. explicit target_node='local' NEVER falls back to CLOUD-WORKER even after grace period
+  const t3 = store.createTask({ source: 'mailbox', title: 'Task 3', body: 'local only', priority: 1, target_node: 'local', status: 'queued' });
+  await scheduler.tick();
+  assert.equal(dispatches.length, 2);
+  assert.equal(store.getTask(t3.id).status, 'queued');
 });

@@ -109,7 +109,7 @@ async function sendDirectSmtp({ host, port, user, pass, mail, signal = null, tim
       `X-Nera-Task-Id: ${mail.headers['X-Nera-Task-Id']}`,
       'Content-Type: text/plain; charset=utf-8',
       '',
-      mail.text.replace(/^\./gm, '..'),
+      String(mail.text || '').replace(/\r\n|\r|\n/g, '\r\n').replace(/^\./gm, '..'),
       '.'
     ].join('\r\n');
     await sendSmtpCommand(socket, rawMsg, '250', { timeoutMs, signal });

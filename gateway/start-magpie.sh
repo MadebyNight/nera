@@ -19,8 +19,8 @@ if [[ ! -f "$ENC_FILE" ]]; then
   exit 1
 fi
 
-mkdir -p "$TMPFS_DIR/magpie" "$TMPFS_DIR/home/.codex" "$TMPFS_DIR/cache" "$TMPFS_DIR/data" "$TMPFS_DIR/state"
-chmod 700 /run/nera-magpie "$TMPFS_DIR" "$TMPFS_DIR/magpie"
+mkdir -p "$TMPFS_DIR/magpie" "$TMPFS_DIR/home/.codex" "$TMPFS_DIR/cache" "$TMPFS_DIR/data" "$TMPFS_DIR/state" /var/lib/nera-magpie/gateway-conversations
+chmod 700 /run/nera-magpie "$TMPFS_DIR" "$TMPFS_DIR/magpie" /var/lib/nera-magpie /var/lib/nera-magpie/gateway-conversations
 
 if [[ -n "${NERA_MASTER_KEY:-}" ]]; then
   openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in "$ENC_FILE" -pass env:NERA_MASTER_KEY \
@@ -33,8 +33,12 @@ else
   exit 1
 fi
 
-chown -R 65532:65532 "$TMPFS_DIR"
-chmod -R u+rwX,go-rwx "$TMPFS_DIR"
+# The local provider source is versioned with Nera, so boot and plugin updates keep
+# the context/usage fix instead of reinstalling the community's older ACP bridge.
+node "$SCRIPT_DIR/configure-mistral-vibe.mjs" "$TMPFS_DIR/magpie"
+
+chown -R 65532:65532 "$TMPFS_DIR" /var/lib/nera-magpie/gateway-conversations
+chmod -R u+rwX,go-rwx "$TMPFS_DIR" /var/lib/nera-magpie/gateway-conversations
 if [[ -f /etc/nera/cloud.env ]]; then
   set -a
   # shellcheck disable=SC1091

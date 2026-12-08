@@ -10,7 +10,7 @@
     "node": ">=24.0.0"
   },
   "scripts": {
-    "test": "node --test tests/*.test.mjs",
+    "test": "node --import ./tools/test-env.mjs --test tests/*.test.mjs",
     "init:workspace": "node scripts/init-workspace.mjs",
     "onboarding:check": "node scripts/check-onboarding.mjs",
     "memory": "node tools/memory.mjs",

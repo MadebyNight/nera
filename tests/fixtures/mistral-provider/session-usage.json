@@ -1,0 +1,23 @@
+{
+  "source": "mbx_faa9a0ea-7cd/pp_dddfda028faa47a4, sanitized durable ACP snapshots",
+  "rounds": [
+    {
+      "used": 16396,
+      "promptTokens": 90646,
+      "completionTokens": 1005,
+      "cachedTokens": 75520
+    },
+    {
+      "used": 16681,
+      "promptTokens": 107154,
+      "completionTokens": 1178,
+      "cachedTokens": 91904
+    },
+    {
+      "used": 17480,
+      "promptTokens": 124338,
+      "completionTokens": 1474,
+      "cachedTokens": 108544
+    }
+  ]
+}

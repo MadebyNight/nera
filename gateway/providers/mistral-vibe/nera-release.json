@@ -1,0 +1,91 @@
+{
+  "version": "nera-acp-metering-v2",
+  "base_revision": "1836fbdca0a17dcd5309e195cc26a18b7b5b09f4",
+  "upstream_fix_revision": "71a87892c8e5bdbdac423a990f991c62a4136fb2",
+  "files": {
+    "LICENSE": "e4796365684d9e959145aa5a88796121edf0072b4c4b7617336ef2968b67a7e3",
+    "assets/icon.svg": "d3e6d8f2321d17cf9789e551f0a4e0163e22075cfd3978c759d4c7bcbe982116",
+    "index.mjs": "e8b01a1150eff647d800311e7fbb8bf4d5bec02a7944bdc9000b27cbf2034b45",
+    "package.json": "a6dada05a949666751f268f4af74ebe123cd82f22f5cb347b002cfd7ff4bc7f8",
+    "src/acp/config.mjs": "814299bc3c938dd27b8f0b96110bc710d2c305ea28d8e578b26cc7c3050294cb",
+    "src/acp/jsonrpc.mjs": "d75b32d1385ff5a78af91dc9a960352423ffad25a6b0ec78816b8ed45c1039dc",
+    "src/acp/mcp.mjs": "55e6fbda16702ece6fb0589d51a79cf56c165a7a5e642f3c73fa9d57b0078b16",
+    "src/acp/metering.mjs": "3cd0db1113b172ddbecc44688d95b31576d2f4075f9d8f6da7bf399aaff346ca",
+    "src/acp/openai.mjs": "3daa4446c0518a48e4a1f712efa30a32032dfc2629ea0be2248471c93902003e",
+    "src/acp/runtime.mjs": "e0d0f0866778851a902486b98f2d7366599991e866053366b6c9e30cfe017642",
+    "src/billing.mjs": "cf555423e114cebcd75d2214720d7c295ad904a9f67b75443015450ec563a47b",
+    "src/core.mjs": "ab9f0adb3f5fd21789ba724a7ece1fedea02ffdd73bbed2dad4e2e3982014a9c",
+    "src/proxy.mjs": "d36e867b2ee10f1807745bcb50c461ed2a31468700c03f5df2bdd84ab4f5211c",
+    "src/thinking.mjs": "acd139b7372bf5647be3a38ddbb1e2e0edada61cdf5b306bdd116055c8074986",
+    "src/transport.mjs": "89f2ca512a59e88e419061ddc3ad56fbb5181de70d8dac27bd7414970e907c0f"
+  },
+  "tests": {
+    "v1_baseline": {
+      "production_original_upstream": {
+        "tests": 107,
+        "pass": 107,
+        "fail": 0
+      },
+      "pr5_upstream": {
+        "tests": 108,
+        "pass": 108,
+        "fail": 0
+      },
+      "original_and_pr5_production_fixture": {
+        "per_variant_tests": 2,
+        "per_variant_pass": 0,
+        "per_variant_fail": 2,
+        "outputs": [
+          1005,
+          1178,
+          1474,
+          1474
+        ],
+        "expected_outputs": [
+          1005,
+          173,
+          296,
+          0
+        ]
+      },
+      "release_upstream": {
+        "tests": 108,
+        "pass": 108,
+        "fail": 0,
+        "evidence": "vendor-final-upstream-test-output.txt"
+      },
+      "release_regressions": {
+        "tests": 9,
+        "pass": 9,
+        "fail": 0,
+        "evidence": "vendor-final-regressions-test-output.txt"
+      },
+      "real_model_calls": 0,
+      "fixed_magpie_context_conversion": {
+        "tests": 1,
+        "subtests": 5,
+        "pass": true,
+        "fail": 0,
+        "magpie_revision": "c561ad10dbc069861bf0ecdaaf1580bd6aeff9cc",
+        "evidence": "core-context-conversion-test/test-output.txt",
+        "target_functions": "verbatim cUsage.counted and Usage.anthropic"
+      }
+    },
+    "related_release_regressions": {
+      "tests": 124,
+      "pass": 124,
+      "fail": 0,
+      "real_model_calls": 0,
+      "evidence": "2026-12-02-task-timeout/evidence/regressions-release.txt"
+    }
+  },
+  "interface": {
+    "metering_header": "X-Nera-Metering-Id",
+    "metering_directory": "NERA_METERING_DIR or /config/magpie/nera-metering",
+    "cancel_marker": "cancel/<actual ACP session UUID>.json",
+    "cancel_poll_ms": 250,
+    "metering_request_header": "X-Nera-Metering-Id (proxy-generated before forwarding)",
+    "request_receipts": "requests/<request UUID>/<attempt UUID>.json",
+    "response_identity": "chatcmpl-nera-<attempt UUID>; Magpie msg_nera- and resp_ aliases retain attempt identity"
+  }
+}

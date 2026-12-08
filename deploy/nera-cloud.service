@@ -4,9 +4,11 @@ After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=/opt/nera
+WorkingDirectory=/opt/agent-memory
+StateDirectory=nera-cloud
+Environment=NERA_WATCHDOG_CHECKPOINT=/var/lib/nera-cloud/last-good
 EnvironmentFile=/etc/nera/cloud.env
-ExecStart=/usr/bin/node /opt/nera/cloud/watchdog.mjs --daemon
+ExecStart=/usr/bin/node /opt/agent-memory/cloud/watchdog.mjs --daemon
 Restart=always
 RestartSec=3
 

@@ -72,7 +72,9 @@ export function verifyTotpCode(secretBase32, code, { timestampMs = Date.now(), w
   return false;
 }
 
-export const LOGIN_HTML = (errorMsg = '') => `<!doctype html>
+const escapeHtml = value => String(value).replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
+
+export const LOGIN_HTML = (errorMsg = '', { product = 'Magpie 配置后台', destination = '' } = {}) => `<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
@@ -96,8 +98,9 @@ export const LOGIN_HTML = (errorMsg = '') => `<!doctype html>
       </svg>
     </div>
     <h1 class="hig-title">Nera 身份验证器</h1>
-    <p class="hig-subtitle">输入手机验证器中的 6 位动态验证码以访问 Magpie 控制台</p>
+    <p class="hig-subtitle">输入手机验证器中的 6 位动态验证码以访问 ${escapeHtml(product)}</p>
     ${errorMsg ? `<div class="hig-alert-danger" role="alert">${errorMsg}</div>` : ''}
+    <input type="hidden" name="destination" value="${escapeHtml(destination)}">
     <input type="hidden" name="code" id="full-code">
     <div class="hig-otp-row" id="otp-row" aria-label="6位验证码">
       <input class="hig-otp-cell" type="text" inputmode="numeric" maxlength="1" autocomplete="one-time-code" aria-label="第1位" autofocus>
@@ -107,7 +110,7 @@ export const LOGIN_HTML = (errorMsg = '') => `<!doctype html>
       <input class="hig-otp-cell" type="text" inputmode="numeric" maxlength="1" aria-label="第5位">
       <input class="hig-otp-cell" type="text" inputmode="numeric" maxlength="1" aria-label="第6位">
     </div>
-    <button class="hig-btn-primary" type="submit">继续</button>
+    <button class="hig-btn-primary" id="totp-submit-btn" type="submit">继续</button>
     <p class="hig-footnote">单次验证有效 4 小时 · 由 TOTP 动态保护</p>
   </form>
 
@@ -115,11 +118,53 @@ export const LOGIN_HTML = (errorMsg = '') => `<!doctype html>
     (function () {
       var form = document.getElementById('totp-form');
       var hidden = document.getElementById('full-code');
+      var submitBtn = document.getElementById('totp-submit-btn');
       var cells = Array.from(document.querySelectorAll('.hig-otp-cell'));
+      var submitting = false;
       function sync() {
         var val = cells.map(function (c) { return c.value; }).join('');
         hidden.value = val;
         return val;
+      }
+      function submitInline() {
+        if (submitting) return;
+        var val = sync();
+        if (val.length !== 6) return;
+        if (!window.fetch) { form.submit(); return; }
+        submitting = true;
+        if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = '验证中...'; }
+        var destInput = form.querySelector('input[name="destination"]');
+        var body = new URLSearchParams({ code: val, destination: destInput ? destInput.value : '' });
+        fetch(form.action, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Nera-Inline': '1' },
+          body: body.toString(),
+          credentials: 'same-origin'
+        }).then(function (res) {
+          var nextTarget = res.headers.get('X-Nera-Target');
+          return res.text().then(function (html) {
+            if (res.ok && nextTarget) {
+              if (window.history && window.history.replaceState) {
+                window.history.replaceState(null, '', nextTarget);
+              }
+              document.open();
+              document.write(html);
+              document.close();
+              return;
+            }
+            if (res.redirected && res.url) {
+              window.location.replace(res.url);
+              return;
+            }
+            document.open();
+            document.write(html);
+            document.close();
+          });
+        }).catch(function () {
+          submitting = false;
+          if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = '继续'; }
+          form.submit();
+        });
       }
       cells.forEach(function (cell, idx) {
         cell.addEventListener('input', function () {
@@ -134,7 +179,7 @@ export const LOGIN_HTML = (errorMsg = '') => `<!doctype html>
             cell.value = clean;
             if (clean && idx < 5) cells[idx + 1].focus();
           }
-          if (sync().length === 6) form.submit();
+          if (sync().length === 6) submitInline();
         });
         cell.addEventListener('keydown', function (e) {
           if (e.key === 'Backspace' && !cell.value && idx > 0) {
@@ -149,10 +194,28 @@ export const LOGIN_HTML = (errorMsg = '') => `<!doctype html>
           e.preventDefault();
           pasted.split('').forEach(function (ch, i) { if (cells[i]) cells[i].value = ch; });
           cells[Math.min(5, pasted.length - 1)].focus();
-          if (sync().length === 6) form.submit();
+          if (sync().length === 6) submitInline();
         });
       });
-      form.addEventListener('submit', function () { sync(); });
+      form.addEventListener('submit', function (e) {
+        if (window.fetch) {
+          e.preventDefault();
+          submitInline();
+        } else {
+          sync();
+        }
+      });
+      function focusFirstEmpty() {
+        var target = cells.find(function (c) { return !c.value; }) || cells[0];
+        if (target && typeof target.focus === 'function') {
+          try { target.focus({ preventScroll: true }); } catch (_e) { target.focus(); }
+        }
+      }
+      focusFirstEmpty();
+      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', focusFirstEmpty);
+      window.addEventListener('load', focusFirstEmpty);
+      if (window.requestAnimationFrame) window.requestAnimationFrame(focusFirstEmpty);
+      setTimeout(focusFirstEmpty, 60);
     }());
   </script>
 </body>
@@ -160,8 +223,6 @@ export const LOGIN_HTML = (errorMsg = '') => `<!doctype html>
 
 export function createTotpGate(options = {}) {
   const totpSecret = options.totpSecret ?? process.env.NERA_TOTP_SECRET ?? '';
-  const envEnabled = /^(1|true|yes|on)$/i.test(process.env.NERA_TOTP_ENABLED || '');
-  const enabled = options.enabled ?? (options.totpSecret ? true : envEnabled);
   const sessionSecret = options.sessionSecret ?? process.env.NERA_SESSION_SECRET ?? crypto.randomBytes(32).toString('hex');
   const upstreamHost = options.upstreamHost || '127.0.0.1';
   const upstreamPort = Number(options.upstreamPort || process.env.MAGPIE_WEB_PORT || 3430);
@@ -181,7 +242,13 @@ export function createTotpGate(options = {}) {
     if (!cookieHeader) return false;
     const match = cookieHeader.match(/(?:^|;\s*)nera_2fa=([^;]+)/);
     if (!match) return false;
-    const [expStr, sig] = decodeURIComponent(match[1]).split('.');
+    let decoded;
+    try {
+      decoded = decodeURIComponent(match[1]);
+    } catch {
+      return false;
+    }
+    const [expStr, sig] = decoded.split('.');
     if (!expStr || !sig) return false;
     const exp = Number(expStr);
     if (!Number.isFinite(exp) || exp <= Date.now()) return false;
@@ -209,7 +276,7 @@ export function createTotpGate(options = {}) {
     req.pipe(proxyReq);
   }
 
-  const server = http.createServer(async (req, res) => {
+  async function handleHttp(req, res) {
     const ip = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket.remoteAddress || 'unknown';
 
     if (req.method === 'POST' && req.url === '/_nera_auth/login') {
@@ -266,34 +333,48 @@ export function createTotpGate(options = {}) {
     }
 
     proxyHttp(req, res);
+  }
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      await handleHttp(req, res);
+    } catch {
+      if (res.destroyed || res.writableEnded) return;
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(LOGIN_HTML());
+    }
   });
 
   server.on('upgrade', (req, socket, head) => {
     socket.on('error', () => {});
-    if (!verifyCookie(req.headers.cookie)) {
-      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-      socket.destroy();
-      return;
-    }
-    const upstream = net.connect(upstreamPort, upstreamHost, () => {
-      const headerLines = [`${req.method} ${req.url} HTTP/${req.httpVersion}`];
-      for (const [k, v] of Object.entries(req.headers)) {
-        headerLines.push(`${k}: ${k.toLowerCase() === 'host' ? `${upstreamHost}:${upstreamPort}` : v}`);
+    try {
+      if (!verifyCookie(req.headers.cookie)) {
+        socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+        return;
       }
-      upstream.write(headerLines.join('\r\n') + '\r\n\r\n');
-      if (head && head.length) upstream.write(head);
-      upstream.pipe(socket);
-      socket.pipe(upstream);
-    });
-    upstream.on('error', () => { try { socket.destroy(); } catch {} });
+      const upstream = net.connect(upstreamPort, upstreamHost, () => {
+        const headerLines = [`${req.method} ${req.url} HTTP/${req.httpVersion}`];
+        for (const [k, v] of Object.entries(req.headers)) {
+          headerLines.push(`${k}: ${k.toLowerCase() === 'host' ? `${upstreamHost}:${upstreamPort}` : v}`);
+        }
+        upstream.write(headerLines.join('\r\n') + '\r\n\r\n');
+        if (head && head.length) upstream.write(head);
+        upstream.pipe(socket);
+        socket.pipe(upstream);
+      });
+      upstream.on('error', () => { try { socket.destroy(); } catch {} });
+    } catch {
+      socket.destroy();
+    }
   });
 
   async function start(port = Number(process.env.NERA_TOTP_GATE_PORT || 3427), host = process.env.NERA_TOTP_GATE_HOST || '127.0.0.1') {
-    if (!enabled) {
-      throw new Error('TOTP gate is disabled; set NERA_TOTP_ENABLED=1 to enable');
-    }
     if (!totpSecret) {
-      throw new Error('NERA_TOTP_SECRET is required when NERA_TOTP_ENABLED=1');
+      throw new Error('NERA_TOTP_SECRET is required');
     }
     await new Promise((resolve) => server.listen(port, host, resolve));
     const addr = server.address();
@@ -305,15 +386,11 @@ export function createTotpGate(options = {}) {
     await new Promise((resolve) => server.close(resolve));
   }
 
-  return { server, start, stop, enabled };
+  return { server, start, stop };
 }
 
 if (process.argv[1] && path.resolve(fileURLToPath(import.meta.url)) === path.resolve(process.argv[1])) {
   const gate = createTotpGate();
-  if (!gate.enabled) {
-    console.log('[nera-totp-gate] disabled (set NERA_TOTP_ENABLED=1 to enable); not listening');
-    process.exit(0);
-  }
   gate.start().then(({ host, port }) => {
     console.log(`[nera-totp-gate] listening on http://${host}:${port}`);
   });

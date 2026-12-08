@@ -25,7 +25,7 @@ mkdir -p "$(dirname "$ENC_FILE")"
 chmod 700 "$(dirname "$ENC_FILE")"
 
 FILES=()
-for f in providers.json logins.json settings.json gateway.json caller-keys.json plugins.json plugins.yml; do
+for f in providers.json logins.json settings.json gateway.json caller-keys.json plugins.json plugins.yml plugin-auth.json plugin-providers.json; do
   if [[ -f "$TMPFS_MAGPIE/$f" ]]; then
     FILES+=("$f")
   fi
