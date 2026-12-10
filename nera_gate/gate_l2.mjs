@@ -45,10 +45,17 @@ function extractReferencedFiles(repoDir, text) {
     candidates.add(m[1]);
   }
   const snippets = [];
+  const root = path.resolve(repoDir);
+  let realRoot;
+  try { realRoot = fs.realpathSync(root); } catch { return ''; }
   for (const rel of candidates) {
-    const abs = path.resolve(repoDir, rel);
-    if (!abs.startsWith(path.resolve(repoDir) + path.sep)) continue;
-    const content = readTextSafe(abs);
+    const abs = path.resolve(root, rel);
+    if (!abs.startsWith(root + path.sep)) continue;
+    // Resolve symlinks before reading: a checkout must never leak host files.
+    let realAbs;
+    try { realAbs = fs.realpathSync(abs); } catch { continue; }
+    if (realAbs !== realRoot && !realAbs.startsWith(realRoot + path.sep)) continue;
+    const content = readTextSafe(realAbs);
     if (content) {
       snippets.push(`### ${rel}\n\`\`\`\n${content.slice(0, 2500)}\n\`\`\``);
     }

@@ -424,7 +424,7 @@ test('real renderTrace keeps final circuit-breaker and executor failure red whil
   assert.equal(context.taskEdgeAppearance(failedReturn).markerId, 'arrow-task-error');
   assert.match(context.taskEdgeAppearance(failedReturn).cls, /is-flowing/);
   assert.match(textTree(context.traceBanner), /failed.*max_tokens_exceeded/);
-  assert.match(textTree(context.traceBanner), /535826 tok/);
+  assert.match(textTree(context.traceBanner), /535,826 tok/);
   assert.equal(context.eventList.children.length, 78);
   assert.match(textTree(context.eventList.children[1]), /HTTP 200/);
   assert.match(textTree(context.eventList.children[0]), /failed/);
@@ -489,7 +489,7 @@ test('every new or legacy passport displays cumulative usage including zero with
     Object.assign(trace.passport, { max_tokens: max, used_tokens: used });
     context.renderTrace(trace);
     const usage = context.traceBanner.children.find(child => child.className === 'token-usage');
-    assert.equal(usage.textContent, '累计用量 ' + used + ' tok');
+    assert.equal(usage.textContent, '累计用量 ' + used.toLocaleString('en-US') + ' tok');
     assert.doesNotMatch(textTree(context.traceBanner), /\d+\/\d+ tok|\d+%/);
     assert.equal(context.traceBanner.children.some(child => /budget|is-danger|is-warn/.test(child.className)), false);
     assert.match(textTree(context.traceBanner), /max_tokens_exceeded/, 'historical failure reason is preserved');

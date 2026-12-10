@@ -25,7 +25,7 @@ test('each dispatch recalculates weight using reservations before heartbeat arri
     }
     for (let index = 0; index < 5; index++) store.createTask({ source: 'mailbox', title: 'held task', body: 'hold', target_node: 'local' });
     const dispatched = [];
-    const scheduler = createScheduler({ store, lightWorker: {},
+    const scheduler = createScheduler({ store, lightWorker: {}, maxRepoConcurrency: 0,
       getNodes: () => ['A', 'B'].map(node_id => ({ node_id, online: true, last_seen: Date.now(), active_workers: 0, max_workers: 6 })),
       sendToNode: node => { dispatched.push(node); return true; }
     });
@@ -103,7 +103,7 @@ test('live settings, effective weights and SSE follow dispatch, completion and r
       }
     } catch (error) { if (!abort.signal.aborted) throw error; }
   })();
-  const tasks = Array.from({ length: 5 }, () => server.store.createTask({ source: 'mailbox', title: 'held read-only task', body: 'hold', target_node: 'local' }));
+  const tasks = Array.from({ length: 5 }, () => server.store.createTask({ source: 'mailbox', title: 'held read-only task', body: 'hold', workspace_mode: 'host', target_node: 'local' }));
   await server.scheduler.tick();
   await waitFor(() => pending.size === 5);
   const busy = server.getNodesSnapshot().find(node => node.node_id === 'A');

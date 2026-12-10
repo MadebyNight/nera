@@ -205,11 +205,12 @@ export function buildClaudePrompt(passport) {
       'Use native Claude Code Agent Teams (`dev` / specialist roles) communicating via native Mailbox to implement the change and write/run tests.',
       '- Do not add a separate internal acceptance role; final independent acceptance runs in the outer verification pass.',
       '- Prefix any GitHub PR title and Issue/PR comment body with `[Nera] `.',
+      '- When opening a GitHub PR, write a complete PR body following `assistant/pr-template.md`: `## 问题描述`, `## 解决方案`, `## 变更清单`, `## 测试说明` (with final HEAD SHA, exact commands and pass/fail counts), `## 影响范围`, `## 检查清单`, and `Refs #<issue>`. Never open a blank or one-line PR.',
       '',
       passport.prompt
     ].join('\n');
   }
-  return `${passport.prompt}\n\n[GitHub Identity Rule] If you create any GitHub PR or Issue/PR comment, prefix the PR title and comment body with "[Nera] ".`;
+  return `${passport.prompt}\n\n[GitHub Identity Rule] If you create any GitHub PR or Issue/PR comment, prefix the PR title and comment body with "[Nera] ". When opening a PR, write a complete structured body (## 问题描述, ## 解决方案, ## 变更清单, ## 测试说明 with final HEAD SHA and real test command output, ## 影响范围, ## 检查清单, Refs #...) per assistant/pr-template.md; never open a blank or one-line PR.`;
 }
 
 export function startPassportRunner(passport, options = {}) {
@@ -246,6 +247,8 @@ export function startPassportRunner(passport, options = {}) {
   let aborted = false;
   let abortReason = null;
   let scopeEventsFile = null;
+  let credHelperFile = null;
+  let resumeFromBranch = null;
   let supervisionDir = null;
   let finished = false;
   const progress = { started_at: Date.now(), last_output_at: null, phase: 'preparing', recent: [], tail: [] };
@@ -484,6 +487,23 @@ export function startPassportRunner(passport, options = {}) {
             baseBranch = defaultRef.stdout?.trim().replace(/^origin\//, '') || 'main';
           }
           const baseRevision = passport.base_commit || ('origin/' + baseBranch);
+          let worktreeStartRef = baseRevision;
+          const versionPrefixMatch = branch.match(/^(.*)-v\d+$/);
+          if (versionPrefixMatch) {
+            const prefix = versionPrefixMatch[1];
+            const refsRes = await git(['for-each-ref', '--sort=-committerdate', '--format=%(refname:short)', 'refs/heads/']);
+            if (refsRes.status === 0 && refsRes.stdout) {
+              for (const candidate of refsRes.stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean)) {
+                if (!candidate.startsWith(prefix + '-v') || candidate.includes('.stale-')) continue;
+                const aheadRes = await git(['rev-list', '--count', `${baseRevision}..${candidate}`]);
+                if (aheadRes.status === 0 && Number(aheadRes.stdout.trim()) > 0) {
+                  worktreeStartRef = candidate;
+                  resumeFromBranch = candidate;
+                  break;
+                }
+              }
+            }
+          }
           await git(['worktree', 'prune']);
           const wtList = await git(['worktree', 'list', '--porcelain']);
           if (wtList.status === 0 && wtList.stdout) {
@@ -494,6 +514,7 @@ export function startPassportRunner(passport, options = {}) {
                 const st = await git(['status', '--porcelain'], curPath);
                 if (st.status === 0 && !st.stdout.trim()) {
                   await git(['worktree', 'remove', curPath]);
+                  await git(['branch', '-D', branch]);
                 } else {
                   await git(['branch', '-M', branch, `${branch}.stale-${passport.id}`], curPath);
                   await git(['checkout', '--detach'], curPath);
@@ -502,7 +523,7 @@ export function startPassportRunner(passport, options = {}) {
             }
             await git(['worktree', 'prune']);
           }
-          const wtRes = await git(['worktree', 'add', '-B', branch, worktreeDir, baseRevision]);
+          const wtRes = await git(['worktree', 'add', '-b', branch, worktreeDir, worktreeStartRef]);
           if (wtRes.status !== 0) {
             throw new Error(`git worktree add failed: ${sanitizeGitErr(wtRes.stderr || wtRes.error?.message || '')}`);
           }
@@ -525,6 +546,8 @@ export function startPassportRunner(passport, options = {}) {
         options.onStarted?.({ workspace_mode: 'host' });
       }
 
+      const nodeIdForAuth = options.nodeId || process.env.NERA_NODE_ID || '';
+      const useDynamicNodeToken = !hostWorkspace && Boolean(cloudUrl && apiToken && nodeIdForAuth && (passport.github_token || isCloudWorker || !process.env.GH_TOKEN));
       const env = {
         ...gitEnv,
         ANTHROPIC_BASE_URL: magpieHost,
@@ -539,7 +562,7 @@ export function startPassportRunner(passport, options = {}) {
         NERA_SCOPE_ALLOW_TESTS: passport.task_scope?.allow_tests ? '1' : '0',
         NERA_SCOPE_ALLOW_INSTALL: passport.task_scope?.allow_install ? '1' : '0',
         NERA_SCOPE_ALLOW_BUILD: passport.task_scope?.allow_build ? '1' : '0',
-        NERA_NODE_ID: options.nodeId || process.env.NERA_NODE_ID || '',
+        NERA_NODE_ID: nodeIdForAuth,
         NERA_CLOUD_URL: cloudUrl,
         NERA_API_TOKEN: apiToken
       };
@@ -555,12 +578,74 @@ export function startPassportRunner(passport, options = {}) {
           env.GITHUB_TOKEN = gitToken;
         }
       }
+      if (useDynamicNodeToken) {
+        fs.mkdirSync(workspaceRoot, { recursive: true });
+        credHelperFile = path.join(workspaceRoot, '.nera-cred-' + passport.id + '.mjs');
+        const helperSource = `const op = process.argv[2] || '';
+if (op !== 'get') process.exit(0);
+let input = '';
+for await (const c of process.stdin) input += c;
+if (!/host=github\\.com/i.test(input)) process.exit(0);
+let token = process.env.NERA_FALLBACK_GH_TOKEN || '';
+const url = process.env.NERA_CLOUD_URL;
+const nodeId = process.env.NERA_NODE_ID;
+const apiToken = process.env.NERA_API_TOKEN;
+const passportId = process.env.NERA_PASSPORT_ID;
+if (url && nodeId && apiToken) {
+  try {
+    const res = await fetch(url.replace(/\\/$/, '') + '/api/nodes/github-token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-nera-node-id': nodeId, Authorization: 'Bearer ' + apiToken },
+      body: JSON.stringify({ passport_id: passportId }),
+      signal: AbortSignal.timeout(8000)
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (data?.token) token = data.token;
+    }
+  } catch {}
+}
+if (token) process.stdout.write('username=x-access-token\\npassword=' + token + '\\n');
+`;
+        fs.writeFileSync(credHelperFile, helperSource, { mode: 0o700 });
+        env.NERA_FALLBACK_GH_TOKEN = gitToken;
+        env.GIT_CONFIG_COUNT = '1';
+        env.GIT_CONFIG_KEY_0 = 'credential.https://github.com.helper';
+        env.GIT_CONFIG_VALUE_0 = `!"${process.execPath.replaceAll('\\', '/')}" "${credHelperFile.replaceAll('\\', '/')}"`;
+      }
+      let tokenRefreshedAt = Date.now();
+      const refreshGhTokenIfNeeded = async () => {
+        if (!useDynamicNodeToken || Date.now() - tokenRefreshedAt < 40 * 60 * 1000) return;
+        try {
+          const fetchFn = options.fetchImpl || globalThis.fetch;
+          const res = await fetchFn(cloudUrl.replace(/\/$/, '') + '/api/nodes/github-token', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-nera-node-id': nodeIdForAuth, Authorization: 'Bearer ' + apiToken },
+            body: JSON.stringify({ passport_id: passport.id }),
+            signal: AbortSignal.timeout(8000)
+          });
+          if (res.ok) {
+            const data = await res.json();
+            if (data?.token) {
+              env.GH_TOKEN = data.token;
+              env.GITHUB_TOKEN = data.token;
+              env.NERA_FALLBACK_GH_TOKEN = data.token;
+              tokenRefreshedAt = Date.now();
+            }
+          }
+        } catch {}
+      };
       if (passport.engine === 'claude-team') {
         env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS = '1';
       }
 
-      const prompt = buildClaudePrompt(passport);
+      const rawPrompt = buildClaudePrompt(passport);
+      const prompt = resumeFromBranch
+        ? `[Nera Resume] 当前 worktree 已继承上一轮未推送的本地分支 \`${resumeFromBranch}\` 的全部提交。请先执行 \`git log -n 5 --oneline\` 与 \`git status\` 检查已有改动与测试证据，直接续跑未完成步骤或重试推送，不要从头重写。\n\n${rawPrompt}`
+        : rawPrompt;
       const cwd = hostWorkspace ? hostDir : (skipWorktree ? workspaceRoot : worktreeDir);
+      env.NERA_AUTONOMY_MODE = passport.autonomy_mode || 'autonomous';
+      env.NERA_WORKTREE_ROOT = cwd;
       env.NERA_SCOPE_REPORT_PATHS = JSON.stringify((passport.task_scope?.report_paths || []).map(report => path.resolve(cwd, report)));
       delete env.NERA_SCOPE_EVENTS_FILE;
       delete env.NERA_SCOPE_DEADLINE_AT;
@@ -579,6 +664,7 @@ export function startPassportRunner(passport, options = {}) {
       const run = async (input, { review = false, phase = null, resumeSessionId = null } = {}) => {
         progress.phase = phase || (review ? 'acceptance' : 'executing');
         abortController.signal.throwIfAborted();
+        await refreshGhTokenIfNeeded();
         const safeResumeId = validSessionId(resumeSessionId);
         const runArgs = [
           ...baseArgs,
@@ -630,8 +716,17 @@ export function startPassportRunner(passport, options = {}) {
           cli.stdin?.end(input);
         });
       };
-      const runResult = await run(prompt);
+      const isAcceptNode = passport.node_kind === 'accept';
+      const requiresAcceptance = isAcceptNode
+        ? true
+        : (passport.requires_acceptance === 0 || passport.requires_acceptance === false
+          ? false
+          : Boolean(passport.requires_acceptance));
+      const runResult = isAcceptNode
+        ? { code: 0, out: '', err: '', resultText: prompt, resultEvent: null }
+        : await run(prompt);
       const isRunOk = (res) => {
+        if (isAcceptNode) return { blocked: false, ok: !aborted, text: prompt };
         const blocked = hasBlockingDenials(res.out, scopeEventsFile, res.resultEvent) || /permission denied by policy|blocked by .*policy/i.test(res.err);
         const explicitError = res.resultEvent?.type === 'result' && res.resultEvent.is_error === true;
         const streamOk = res.resultEvent?.type === 'result'
@@ -704,12 +799,14 @@ export function startPassportRunner(passport, options = {}) {
         return { passed, reviewOk: reviewState.ok, reviewBlocked: reviewState.blocked, commit, text, record, review, acceptance: resultAcceptance };
       };
 
-      if (ok && passport.requires_acceptance && !skipWorktree && !hostWorkspace) {
+      if (ok && requiresAcceptance && !skipWorktree && !hostWorkspace) {
+        try { options.onPhase?.({ phase: 'acceptance', rework_round: 0 }); } catch {}
         let acc = await runIndependentAcceptance(report);
-        const maxRework = Number.isInteger(options.maxAcceptanceRework) ? options.maxAcceptanceRework : 1;
+        const maxRework = isAcceptNode ? 0 : (Number.isInteger(options.maxAcceptanceRework) ? options.maxAcceptanceRework : 1);
         let reworkRound = 0;
         while (!acc.passed && acc.reviewOk && !acc.reviewBlocked && !aborted && reworkRound < maxRework && acc.record?.passport_id === passport.id && acc.record?.verdict === 'failed') {
           reworkRound += 1;
+          try { options.onPhase?.({ phase: 'rework', rework_round: reworkRound }); } catch {}
           const defectReport = (acc.text || acc.review.resultText || extractClaudeResult(acc.review.out) || '').slice(-4000);
           const buildReworkPrompt = (includeBrief) => [
             `[In-Place Rework #${reworkRound}] Independent acceptance failed on commit ${acc.commit || 'HEAD'} in this worktree.`,
@@ -738,6 +835,7 @@ export function startPassportRunner(passport, options = {}) {
             acceptance = acc.acceptance;
             break;
           }
+          try { options.onPhase?.({ phase: 'acceptance', rework_round: reworkRound }); } catch {}
           acc = await runIndependentAcceptance(report, defectReport);
         }
         if (ok) {
@@ -755,7 +853,16 @@ export function startPassportRunner(passport, options = {}) {
         }
       }
       const artifacts = snapshotArtifacts(acceptance?.tests || { reported_summary: String(reason || '').slice(0, 4000) });
+      const isAcceptanceTask = Boolean(requiresAcceptance || isAcceptNode);
+      const execution = (aborted || policyBlocked || !ok)
+        ? {
+          status: aborted ? 'failed' : (policyBlocked ? 'blocked' : 'failed'),
+          executed: Boolean(!aborted && !policyBlocked && isAcceptanceTask),
+          error_code: aborted ? 'aborted' : (policyBlocked ? 'blocked_by_policy' : 'execution_failed')
+        }
+        : (isAcceptanceTask ? { status: 'completed', executed: true } : { status: 'completed' });
       resolve({ passport_id:passport.id, task_id:passport.task_id, status:ok ? 'completed' : 'failed', pr_url:prUrl,
+        execution,
         ...(artifacts ? { artifacts } : {}),
         accept_report:aborted ? 'Aborted: ' + abortReason : reason, ...(acceptance ? {acceptance} : {}),
         completed_at:Date.now(), exit_code:aborted ? 137 : (policyBlocked ? 126 : (ok ? 0 : (finalExitCode || 1))) });
@@ -766,6 +873,7 @@ export function startPassportRunner(passport, options = {}) {
         passport_id: passport.id,
         task_id: passport.task_id,
         status: 'failed',
+        execution: { status: 'failed', executed: false, error_code: aborted ? 'aborted' : 'runner_exception' },
         pr_url: null,
         ...(artifacts ? { artifacts } : {}),
         accept_report: aborted ? 'Aborted: ' + abortReason : err.message,
@@ -777,6 +885,7 @@ export function startPassportRunner(passport, options = {}) {
       finished = true;
       progress.phase = aborted ? 'aborted' : 'finished';
       if (scopeEventsFile) try { fs.unlinkSync(scopeEventsFile); } catch {}
+      if (credHelperFile) try { fs.unlinkSync(credHelperFile); } catch {}
       if (supervisionDir) {
         try {
           for (const name of fs.readdirSync(supervisionDir)) {

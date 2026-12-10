@@ -459,7 +459,7 @@ test('Stage 8: CLOUD-WORKER fallback priority, 30s disconnect grace, target_node
   });
 
   // 1. local online & idle -> auto task goes ONLY to MAC-MAIN, never CLOUD-WORKER
-  const t1 = store.createTask({ source: 'mailbox', title: 'Task 1', body: 'code', priority: 1, target_node: 'auto', status: 'queued' });
+  const t1 = store.createTask({ source: 'mailbox', parent_task_id: 'root_triage', title: 'Task 1', body: 'code', priority: 1, target_node: 'auto', status: 'queued' });
   await scheduler.tick();
   assert.equal(dispatches.length, 1);
   assert.equal(dispatches[0].nodeId, 'MAC-MAIN');
@@ -470,7 +470,7 @@ test('Stage 8: CLOUD-WORKER fallback priority, 30s disconnect grace, target_node
   nodes[0].offline_since = fakeNow;
   fakeNow += 15000; // +15s (< 30s grace)
   nodes[1].last_seen = fakeNow;
-  const t2 = store.createTask({ source: 'mailbox', title: 'Task 2', body: 'code', priority: 2, is_long_running: 1, target_node: 'auto', status: 'queued' });
+  const t2 = store.createTask({ source: 'mailbox', parent_task_id: 'root_triage', title: 'Task 2', body: 'code', priority: 2, is_long_running: 1, target_node: 'auto', status: 'queued' });
   await scheduler.tick();
   assert.equal(dispatches.length, 1);
   assert.equal(store.getTask(t2.id).status, 'queued');

@@ -18,6 +18,7 @@ services:
       - /var/lib/nera-magpie/gateway-conversations:/config/magpie/gateway-conversations
     tmpfs:
       - /config/cache:rw,exec,nosuid,nodev,size=512m,uid=65532,gid=65532
+      - /config/magpie/runtimes:rw,exec,nosuid,nodev,size=512m,uid=65532,gid=65532
     networks:
       - nera-net
 

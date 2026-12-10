@@ -14,9 +14,19 @@ export function syncRepoCache(parsedSpec, config, { spawnSyncImpl = spawnSync, s
 
   if (!skipGit) {
     const token = config.githubToken || '';
-    const repoUrl = token
-      ? `https://x-access-token:${token}@github.com/${parsedSpec.target_repo}.git`
-      : `https://github.com/${parsedSpec.target_repo}.git`;
+    // Credentials are passed through Git's environment-only extraheader so the
+    // token never appears in the clone URL, argv, remote config or error text.
+    const gitEnv = {
+      ...process.env,
+      GIT_TERMINAL_PROMPT: '0',
+      GIT_CONFIG_COUNT: token ? '1' : '0',
+      ...(token ? {
+        GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader',
+        GIT_CONFIG_VALUE_0: 'AUTHORIZATION: basic ' + Buffer.from('x-access-token:' + token).toString('base64')
+      } : {})
+    };
+    const redact = text => token ? String(text || '').split(token).join('***') : String(text || '');
+    const repoUrl = `https://github.com/${parsedSpec.target_repo}.git`;
 
     if (!fs.existsSync(path.join(repoDir, '.git'))) {
       let cloneRes;
@@ -24,17 +34,17 @@ export function syncRepoCache(parsedSpec, config, { spawnSyncImpl = spawnSync, s
         cloneRes = spawnSyncImpl(
           'git',
           ['clone', '--depth', '1', '--branch', parsedSpec.base_branch, repoUrl, repoDir],
-          { encoding: 'utf8', timeout: 60000 }
+          { encoding: 'utf8', timeout: 60000, env: gitEnv }
         );
       } else {
         cloneRes = spawnSyncImpl(
           'git',
           ['clone', '--depth', '1', repoUrl, repoDir],
-          { encoding: 'utf8', timeout: 60000 }
+          { encoding: 'utf8', timeout: 60000, env: gitEnv }
         );
       }
       if (cloneRes.status !== 0) {
-        throw new Error(`git clone failed: ${(cloneRes.stderr || cloneRes.stdout || '').replace(token, '***')}`);
+        throw new Error(`git clone failed: ${redact(cloneRes.stderr || cloneRes.stdout)}`);
       }
     } else {
       let fetchRes;
@@ -42,25 +52,25 @@ export function syncRepoCache(parsedSpec, config, { spawnSyncImpl = spawnSync, s
         fetchRes = spawnSyncImpl(
           'git',
           ['fetch', 'origin', parsedSpec.base_branch, '--depth', '1'],
-          { cwd: repoDir, encoding: 'utf8', timeout: 30000 }
+          { cwd: repoDir, encoding: 'utf8', timeout: 30000, env: gitEnv }
         );
       } else {
         fetchRes = spawnSyncImpl(
           'git',
           ['fetch', 'origin', 'HEAD', '--depth', '1'],
-          { cwd: repoDir, encoding: 'utf8', timeout: 30000 }
+          { cwd: repoDir, encoding: 'utf8', timeout: 30000, env: gitEnv }
         );
       }
       if (fetchRes.status !== 0) {
-        throw new Error(`git fetch failed: ${fetchRes.stderr || fetchRes.stdout || ''}`);
+        throw new Error(`git fetch failed: ${redact(fetchRes.stderr || fetchRes.stdout)}`);
       }
       const resetRes = spawnSyncImpl(
         'git',
         ['reset', '--hard', 'FETCH_HEAD'],
-        { cwd: repoDir, encoding: 'utf8', timeout: 15000 }
+        { cwd: repoDir, encoding: 'utf8', timeout: 15000, env: gitEnv }
       );
       if (resetRes.status !== 0) {
-        throw new Error(`git reset failed: ${resetRes.stderr || resetRes.stdout || ''}`);
+        throw new Error(`git reset failed: ${redact(resetRes.stderr || resetRes.stdout)}`);
       }
     }
   }

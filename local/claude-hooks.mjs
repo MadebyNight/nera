@@ -194,8 +194,97 @@ function shellWriteReason(command, env, depth = 0) {
   return null;
 }
 
+function normalizeCommandWords(original) {
+  const words = [...original];
+  const assignments = () => { while (/^[A-Za-z_][\w]*=/.test(words[0] || '')) words.shift(); };
+  assignments();
+  if (words[0] === 'env') { words.shift(); while (words[0]?.startsWith('-')) words.shift(); assignments(); }
+  if (words[0] === 'timeout') {
+    words.shift();
+    while (words[0]?.startsWith('-')) { const flag = words.shift(); if (['-s','--signal','-k','--kill-after'].includes(flag)) words.shift(); }
+    words.shift(); assignments();
+  }
+  while (['command', 'exec', 'nohup'].includes(words[0])) words.shift();
+  return words;
+}
+
+const PROTECTED_BRANCHES = new Set(['main', 'master']);
+
+function gitPushReason(args) {
+  let force = false, protectedTarget = false, deletes = false, mirror = false;
+  const positional = [];
+  for (const arg of args) {
+    if (arg === '--force' || arg === '-f' || arg === '--force-with-lease' || arg.startsWith('--force-with-lease=')
+      || arg === '--force-if-includes') force = true;
+    if (arg === '--delete' || arg === '-d') deletes = true;
+    if (arg === '--mirror' || arg === '--all') mirror = true;
+    if (arg.startsWith('-')) continue;
+    positional.push(arg);
+  }
+  for (const ref of positional) {
+    const target = ref.includes(':') ? ref.split(':').pop() : ref;
+    if (PROTECTED_BRANCHES.has(target.replace(/^\+/, ''))) protectedTarget = true;
+    if (ref.startsWith('+')) force = true;
+  }
+  if (protectedTarget && (force || deletes || mirror)) return 'protected_branch_push';
+  if (force || mirror) return 'force_push';
+  if (protectedTarget) return 'protected_branch_push';
+  return null;
+}
+
+function destructiveDeleteReason(program, args, env) {
+  if (!['rm', 'rmdir', 'unlink', 'shred', 'mv'].includes(program)) return null;
+  const root = path.resolve(env.NERA_WORKTREE_ROOT || process.cwd());
+  const normalize = value => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
+  const realRoot = normalize(root);
+  for (const arg of args) {
+    if (!arg || arg.startsWith('-')) continue;
+    const resolved = normalize(arg);
+    if (resolved === realRoot) return 'destructive_outside_worktree';
+    if (!resolved.startsWith(realRoot + path.sep)) return 'destructive_outside_worktree';
+  }
+  return null;
+}
+
+// Maximum Agency, Minimum Governance: autonomous workers may edit, test and
+// push their working branch, but never irreversibly affect protected branches or
+// host paths outside their worktree.
+export function autonomyGuardrailReason(hookData, env = process.env) {
+  if ((env.NERA_AUTONOMY_MODE || 'autonomous') === 'restricted') return null;
+  if (hookData.tool_name !== 'Bash') return null;
+  const command = hookData.tool_input?.command || '';
+  for (const original of shellCommands(command)) {
+    const words = normalizeCommandWords(original);
+    const program = (words.shift() || '').split(/[\\/]/).at(-1).replace(/\.(?:cmd|exe)$/i, '');
+    if (!program) continue;
+    if (['bash', 'sh', 'zsh', 'dash'].includes(program)) {
+      const code = words.findIndex(word => /^-[a-z]*c[a-z]*$/.test(word));
+      if (code >= 0) {
+        const nested = autonomyGuardrailReason({ tool_name: 'Bash', tool_input: { command: words[code + 1] } }, env);
+        if (nested) return nested;
+      }
+      continue;
+    }
+    if (program === 'gh' && words[0] === 'pr' && words[1] === 'merge') return 'pr_merge';
+    if (program === 'git') {
+      const args = [...words];
+      while (args[0]?.startsWith('-')) {
+        const flag = args.shift();
+        if (['-C','-c','--git-dir','--work-tree','--namespace'].includes(flag)) args.shift();
+      }
+      if (args[0] === 'push') {
+        const reason = gitPushReason(args.slice(1));
+        if (reason) return reason;
+      }
+    }
+    const destructive = destructiveDeleteReason(program, words, env);
+    if (destructive) return destructive;
+  }
+  return null;
+}
+
 export function taskScopeDenial(hookData, env = process.env) {
-  if (env.NERA_TASK_SCOPE !== 'read_only') return null;
+  if (env.NERA_TASK_SCOPE !== 'read_only') return autonomyGuardrailReason(hookData, env);
   if (['Edit','Write','NotebookEdit'].includes(hookData.tool_name)) {
     let reports = [];
     try { reports = JSON.parse(env.NERA_SCOPE_REPORT_PATHS || '[]'); } catch {}
@@ -206,7 +295,8 @@ export function taskScopeDenial(hookData, env = process.env) {
   }
   if (hookData.tool_name === 'Bash') {
     const command = hookData.tool_input?.command || '';
-    return workflowReason(command, env) || shellWriteReason(command, env);
+    return workflowReason(command, env) || shellWriteReason(command, env)
+      || autonomyGuardrailReason(hookData, env);
   }
   return null;
 }
@@ -310,7 +400,7 @@ export async function reportClaudeHook(rawInput = readStdin(), env = process.env
   if (scopeReason) return {
     hookSpecificOutput: {
       hookEventName: 'PreToolUse', permissionDecision: 'deny',
-      permissionDecisionReason: `Nera read-only task scope (${scopeReason}): this action was not requested. Do not retry it through another tool or wrapper. Continue the requested inspection using existing source and evidence, then deliver the answer. Report unavailable verification as unverified; do not repair the environment.`,
+      permissionDecisionReason: `Nera task guardrail (${scopeReason}): this irreversible or unrequested action is blocked. Do not retry it through another tool or wrapper. Continue the authorized work using safe alternatives and report any unavailable verification as unverified.`,
       ...(feedback ? { additionalContext: feedback } : {})
     }
   };

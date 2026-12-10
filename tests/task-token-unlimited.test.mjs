@@ -339,8 +339,9 @@ test('normal worker results arriving after over-limit usage retain the telemetry
   assert.equal(replies[0].content, completion.accept_report);
   assert.equal(node.messages.filter(message => message.type === 'task.abort').length, 0);
   assert.ok(node.messages.filter(message => message.type === 'task.result.ack').every(message => message.cleanup));
-  const acceptanceLog = fs.readFileSync(path.join(f.root, 'memory', '.nera-cloud-accept.log'), 'utf8');
-  assert.equal(acceptanceLog.split('[' + passport.id + ']').length - 1, 1);
+  assert.equal(fs.existsSync(path.join(f.root, 'memory', '.nera-cloud-accept.log')), false);
+  const accEv = f.store.db.prepare("SELECT event, status FROM telemetry_events WHERE task_id=? AND module='acceptance' ORDER BY id DESC LIMIT 1").get(task.id);
+  assert.equal(accEv?.event, 'skipped');
 });
 
 test('overdue active Passports still reach the proxy and middleware after the supervision checkpoint', async t => {

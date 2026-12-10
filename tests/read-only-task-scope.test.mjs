@@ -16,41 +16,40 @@ import { reportClaudeHook, taskScopeDenial } from '../local/claude-hooks.mjs';
 const inventory = '请执行一次只读盘点，同步 MadebyNight/agent-memory 最新代码与架构，不要修改任何代码或配置。查看最近15条 git log --oneline，梳理核心模块与调度链路。如有待配置或测试覆盖短板，一并列出。请只读关键文件，精炼摘要回传即可。';
 const readOnlyEnv = { NERA_TASK_SCOPE: 'read_only' };
 
-test('a read-only inventory does not interpret coverage questions or version commands as test authorization', () => {
-  assert.deepEqual(resolveTaskScope({ body: inventory }), { mode: 'read_only', allow_tests: false, allow_install: false, allow_build: false });
-  for (const body of ['只读检查，运行 node -v 和 git --version。', '只读检查，不要运行测试，也不要安装依赖。', 'Read-only review. Do not run tests or install dependencies.']) {
-    const scope = resolveTaskScope({ body });
-    assert.equal(scope.mode, 'read_only');
-    assert.equal(scope.allow_tests, false, body);
-    assert.equal(scope.allow_install, false, body);
+test('only explicit structured task_scope enables read_only; natural-language mentions stay standard', () => {
+  assert.deepEqual(resolveTaskScope({ task_scope: { mode: 'read_only' } }), { mode: 'read_only', allow_tests: false, allow_install: false, allow_build: false });
+  assert.deepEqual(resolveTaskScope({ task_scope: JSON.stringify({ mode: 'read_only', allow_tests: true, report_paths: ['.cache/review.md'] }) }), {
+    mode: 'read_only', allow_tests: true, allow_install: false, allow_build: false, report_paths: ['.cache/review.md']
+  });
+  assert.deepEqual(resolveTaskScope({ task_scope: 'read_only' }), { mode: 'read_only', allow_tests: false, allow_install: false, allow_build: false });
+  for (const task of [
+    { body: inventory },
+    { source: 'gate_repair', title: '[门禁自修] 先只读核对', body: '只读检查后修改 Issue 正文，不要在未取回原文前重写。' },
+    { source: 'mailbox', body: '只读检查，运行 node -v 和 git --version。' },
+    { source: 'github_issue', body: 'Read-only review. Do not run tests or install dependencies.' },
+    { body: '修复执行器，补测试。' }
+  ]) {
+    assert.deepEqual(resolveTaskScope(task), { mode: 'standard' });
   }
-  for (const body of ['只读代码，运行 npm test 并回报结果。', '只读，允许 npm test', 'Read-only verification: run tests and report output.', 'Read-only review. Do not edit source, but run tests and build.']) {
-    assert.equal(resolveTaskScope({ body }).allow_tests, true, body);
-  }
-  assert.equal(resolveTaskScope({ body: '只读检查，请安装依赖后执行 npm test 和构建验证。' }).allow_install, true);
-  assert.equal(resolveTaskScope({ body: '只读检查，运行构建验证。' }).allow_build, true);
-  assert.equal(resolveTaskScope({ body: '只读，允许 npm run build' }).allow_build, true);
-  assert.deepEqual(resolveTaskScope({ body: '修复执行器，补测试。' }), { mode: 'standard' });
 });
 
-test('read-only scope follows user continuations without inheriting an assistant instruction to run tests', () => {
-  const task = { id: 'next', thread_id: 'thread', title: '继续', body: '继续，回传摘要。' };
+test('explicit task_scope drives task execution without inheriting natural-language read-only hints', () => {
   const previousTasks = [{ id: 'prior', thread_id: 'thread', title: '盘点', body: inventory }];
   const history = [{ direction: 'outbound', content: '我会安装依赖并运行 npm test。' }];
-  const execution = resolveTaskExecution(task, { history, previousTasks });
-  assert.equal(execution.task_scope.mode, 'read_only');
-  assert.equal(execution.task_scope.allow_tests, false);
-  assert.equal(resolveTaskExecution({ ...task, body: '新任务：修复执行器。' }, { history, previousTasks }).task_scope.mode, 'standard');
-  assert.equal(resolveTaskExecution({ ...task, body: '继续，现在修改代码修复问题。' }, { history, previousTasks }).task_scope.mode, 'standard');
-  assert.equal(resolveTaskExecution({ ...task, body: '继续，不允许修改任何文件，只要摘要。' }, { history, previousTasks }).task_scope.mode, 'read_only');
-  const priorTest = [{ ...previousTasks[0], body: '只读代码，运行 npm test。' }];
-  assert.equal(resolveTaskExecution({ ...task, body: '继续只读，禁止测试。' }, { history, previousTasks: priorTest }).task_scope.allow_tests, false);
+  const standardExec = resolveTaskExecution({ id: 'next', thread_id: 'thread', title: '继续', body: '继续，只读检查。' }, { history, previousTasks });
+  assert.deepEqual(standardExec.task_scope, { mode: 'standard' });
+  const explicitPrior = [{ id: 'prior', thread_id: 'thread', title: '盘点', body: inventory, task_scope: { mode: 'read_only' } }];
+  const unannotatedFollowUp = resolveTaskExecution({ id: 'next', thread_id: 'thread', title: '继续', body: '继续，回传摘要。' }, { history, previousTasks: explicitPrior });
+  assert.deepEqual(unannotatedFollowUp.task_scope, { mode: 'standard' });
+  const explicitFollowUp = resolveTaskExecution({ id: 'next', thread_id: 'thread', title: '继续', body: '继续，回传摘要。', task_scope: { mode: 'read_only' } }, { history, previousTasks: explicitPrior });
+  assert.equal(explicitFollowUp.task_scope.mode, 'read_only');
+  assert.equal(explicitFollowUp.task_scope.allow_tests, false);
 });
 
 test('scheduler dispatches a read-only inventory with its scope, supervision checkpoint and a single inspection engine', async t => {
   const store = new NeraStore(':memory:');
   t.after(() => store.close());
-  const task = store.createTask({ source: 'diagnostic', title: '同步架构', body: inventory, priority: 0, target_node: 'auto' });
+  const task = store.createTask({ source: 'diagnostic', title: '同步架构', body: inventory, task_scope: { mode: 'read_only' }, priority: 0, target_node: 'local' });
   let dispatched;
   const scheduler = createScheduler({ store, getNodes: () => [{ node_id: 'fixture', online: true, last_seen: Date.now(), max_workers: 1 }],
     sendToNode: (_id, message) => { dispatched = message.passport; return true; },
@@ -78,7 +77,7 @@ test('scope corrections stop unsolicited test/install workflows but preserve rea
   assert.equal(taskScopeDenial({ tool_name: 'Bash', tool_input: { command: 'npm ci' } }, { ...readOnlyEnv, NERA_SCOPE_ALLOW_INSTALL: '1' }), null);
   assert.equal(taskScopeDenial({ tool_name: 'Bash', tool_input: { command: 'npm run build' } }, { ...readOnlyEnv, NERA_SCOPE_ALLOW_BUILD: '1' }), null);
   assert.equal(taskScopeDenial({ tool_name: 'Bash', tool_input: { command: 'npm test' } }, {}), null);
-  const scope = resolveTaskScope({ body: '只读源码，把报告写到 .cache/review.md' });
+  const scope = resolveTaskScope({ task_scope: { mode: 'read_only', report_paths: ['.cache/review.md'] } });
   assert.deepEqual(scope.report_paths, ['.cache/review.md']);
   const reportEnv = { ...readOnlyEnv, NERA_SCOPE_REPORT_PATHS: JSON.stringify([path.resolve('.cache/review.md')]) };
   assert.equal(taskScopeDenial({ tool_name: 'Write', tool_input: { file_path: path.resolve('.cache/review.md') } }, reportEnv), null);
@@ -112,7 +111,7 @@ test('runner preserves the answer after a scope correction and excludes parent d
     const readOnly = mode !== 'standard';
     let captured;
     const runner = startPassportRunner({ id: 'fixture-' + readOnly, task_id: 'fixture-task', prompt: inventory,
-      ...(readOnly ? { task_scope: resolveTaskScope({ body: inventory }) } : {}), max_duration_sec: 5 }, {
+      ...(readOnly ? { task_scope: resolveTaskScope({ task_scope: { mode: 'read_only' } }) } : {}), max_duration_sec: 5 }, {
       workspaceRoot: root, skipWorktree: true, apiToken: 'fixture-hook-token',
       spawnImpl: (_command, args, options) => {
         captured = { args, env: options.env };

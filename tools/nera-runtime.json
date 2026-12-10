@@ -1,0 +1,70 @@
+{
+  "hooks": {
+    ".codebuddy/settings.json": {
+      "SessionStart": [
+        "memory-hook.mjs"
+      ],
+      "UserPromptSubmit": [
+        "memory-hook.mjs"
+      ],
+      "Stop": [
+        "memory-capture.mjs"
+      ]
+    },
+    ".codex/hooks.json": {
+      "SessionStart": [
+        "memory-hook.mjs"
+      ],
+      "UserPromptSubmit": [
+        "memory-hook.mjs"
+      ],
+      "Stop": [
+        "memory-capture.mjs"
+      ]
+    }
+  },
+  "automations": [
+    {
+      "name": "个人助理巡检",
+      "artifact": "本机健康检查快照",
+      "optional": true
+    },
+    {
+      "name": "工作空间清理巡检",
+      "artifact": "清理巡检记录",
+      "optional": true
+    },
+    {
+      "name": "活跃任务唤醒",
+      "artifact": "Orca 继续执行的回执",
+      "optional": true
+    },
+    {
+      "name": "workspace独立会话监管",
+      "artifact": "Orca 监管覆盖记录"
+    },
+    {
+      "name": "卡死巡检",
+      "artifact": "巡检结论与异常证据",
+      "optional": true
+    },
+    {
+      "name": "日报任务",
+      "artifact": "每日工作汇总/日报"
+    },
+    {
+      "name": "记忆整理",
+      "artifact": ".cache/memory-inbox/done",
+      "trigger": "daily",
+      "time": "23:00",
+      "timezone": "Asia/Shanghai",
+      "precheck": "{inbox} --precheck",
+      "prompt": "从引擎执行 {inbox} --list，按 {guide} 核对用户来源，只整理跨会话有效的草稿。记录实际记忆 ID 或原因，成功后逐天执行 {inbox} --done <日期>。未完成的日期保留草稿。报告结尾单独一行写 memory-review: {\"archived\":[\"YYYY-MM-DD\"]}，只列本次归档成功的日期。"
+    },
+    {
+      "name": "DEV同步",
+      "expectedEnabled": false,
+      "optional": true
+    }
+  ]
+}

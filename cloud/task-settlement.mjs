@@ -1,9 +1,10 @@
-import fs from 'node:fs';
 import path from 'node:path';
-import { withMemoryLock } from './memory-lock.mjs';
 import { repositoryName } from './task-context.mjs';
+import { extractRepoMemoriesFromSettlement } from './repo-memory.mjs';
+import { runSettlementReflector } from './reflector.mjs';
 import { resolveTaskExecution } from './task-capabilities.mjs';
-import { recoveryNodes, taskAvoidNodes } from './scheduler.mjs';
+import { recoveryNodes, resolveRequiresAcceptance, taskAvoidNodes } from './scheduler.mjs';
+import { extractHandoffBlocks } from './task-graph.mjs';
 import { createNeraDecisions, fallbackExecutionRecovery, normalizeExecutionRecovery } from './nera-decisions.mjs';
 
 const finalStatuses = new Set(['done', 'failed', 'cancelled']);
@@ -157,21 +158,31 @@ export function evaluateWorkerResult(task, passport, msg) {
     && msg.acceptance.tests.every((entry) => entry?.status === 'passed');
   const verdictText = explicitPassedAcceptance ? stripFollowUpSection(summary) : summary;
   const verdictMsg = explicitPassedAcceptance ? { ...msg, accept_report: verdictText } : msg;
+  const hasStructuredExecution = Boolean(
+    msg.execution && typeof msg.execution === 'object' && typeof msg.execution.executed === 'boolean' && typeof msg.execution.status === 'string'
+  );
+  const structuredPassed = hasStructuredExecution
+    && msg.execution.executed === true
+    && msg.execution.status === 'completed';
   if (
     msg.status !== 'completed' ||
     msg.exit_code !== 0 ||
+    msg.blocked === true ||
+    (hasStructuredExecution && !structuredPassed) ||
     msg.acceptance?.verdict === 'failed' ||
     (Array.isArray(msg.acceptance?.tests) && msg.acceptance.tests.some((entry) => entry?.status === 'failed')) ||
-    isUnexecutedWorkerResult(verdictMsg, task) ||
-    reportsCurrentFailure(verdictText)
+    (!structuredPassed && (isUnexecutedWorkerResult(verdictMsg, task) || reportsCurrentFailure(verdictText)))
   ) {
-    return { outcome: 'failed', summary: summary || 'worker_execution_failed' };
+    return { outcome: 'failed', summary: summary || msg.execution?.error_code || 'worker_execution_failed' };
   }
   const isPatrolLongTask = Boolean(task.long_task_id) && !msg.pr_url && /巡检|patrol|接单|派单/i.test(`${task.title || ''}\n${task.body || ''}`);
-  if (!['github_issue', 'self_iter'].includes(task.source) || isPatrolLongTask) {
+  const requiresAcceptance = passport?.node_kind === 'accept'
+    || (passport?.requires_acceptance != null ? Boolean(passport.requires_acceptance) : resolveRequiresAcceptance(task));
+  if (!requiresAcceptance || isPatrolLongTask) {
     return {
       outcome: summary || msg.pr_url ? 'done' : 'failed',
-      summary: summary || msg.pr_url || 'empty_worker_result'
+      summary: summary || msg.pr_url || 'empty_worker_result',
+      pr_url: msg.pr_url || undefined
     };
   }
   const evidence = msg.acceptance || {};
@@ -205,6 +216,7 @@ export function evaluateWorkerResult(task, passport, msg) {
 export function createTaskSettlement({
   store,
   memoryDir,
+  skillsRoot = null,
   sendToNode,
   emitTelemetry,
   deliverGithub,
@@ -218,6 +230,7 @@ export function createTaskSettlement({
   fetchImpl,
   magpieUrl,
   magpieKey,
+  brainToolBrokerFactory = null,
   recoveryTimeoutMs = 15000,
   repairCooldownMs = 600000,
   watchPr = null,
@@ -227,8 +240,9 @@ export function createTaskSettlement({
   meteringGraceMs = 300000
 }) {
   const busy = new Map();
-  const decideRecovery = decideExecutionRecovery || createNeraDecisions({ store, fetchImpl, magpieUrl, magpieKey }).decideExecutionRecovery;
+  const decideRecovery = decideExecutionRecovery || createNeraDecisions({ store, fetchImpl, magpieUrl, magpieKey, brainToolBrokerFactory }).decideExecutionRecovery;
   let closed = false;
+  const emittedAcceptance = new Set();
   const isStopped = () => closed || stopped?.();
   const read = (id) => store.db.prepare('SELECT * FROM task_results WHERE passport_id=?').get(id);
   function ack(pp, row) {
@@ -271,7 +285,8 @@ export function createTaskSettlement({
     const recovering = outcome === 'failed' && task.source !== 'infra_repair' && operationalErrorKey(summary)
       && task.recovery_attempts < 2 && (task.max_attempts == null || task.recovery_attempts + 1 < task.max_attempts);
     store.updateTaskStatus(task.id, outcome === 'done' ? 'accepting' : recovering ? 'recovering' : outcome, summary);
-    if (watchPr && outcome === 'done' && task.id.startsWith('gh_') && pr_url) store.completePassportIfActive(pp.id, 'completed');
+    const shouldWatchPr = task.watch_pr != null ? Boolean(task.watch_pr) : task.id.startsWith('gh_');
+    if (watchPr && outcome === 'done' && shouldWatchPr && pr_url) store.completePassportIfActive(pp.id, 'completed');
     return read(pp.id);
   }
 
@@ -375,45 +390,49 @@ export function createTaskSettlement({
       }
       if (await recoverExecution(task, pp, row, controller.signal)) return;
       row = read(id);
-      if (row.outcome === 'done' && pp.node_id !== 'cloud') {
-        await withMemoryLock(
-          () => {
-            if (isStopped()) return;
-            const currentTask = store.getTask(task.id);
-            if (currentTask?.version !== task.version || currentTask.status === 'cancelled'
-              || store.getPassport(id)?.status === 'revoked' || read(id)?.outcome !== 'done') return;
-            const logFile = path.join(memoryDir, '.nera-cloud-accept.log');
-            const marker = '[' + pp.id + ']';
-            if (!fs.existsSync(logFile) || !fs.readFileSync(logFile, 'utf8').includes(marker)) {
-              fs.appendFileSync(
-                logFile,
-                new Date().toISOString() +
-                  ' [' +
-                  task.id +
-                  '] ' +
-                  marker +
-                  ' ' +
-                  (row.pr_url || 'accepted') +
-                  '\n'
-              );
-              emitTelemetry({
-                task_id: task.id,
-                passport_id: id,
-                layer: 'core',
-                module: 'memory',
-                event: 'completed',
-                status: 'idle',
-                payload: { kind: 'acceptance_log' }
-              });
-            }
-          },
-          { memoryDir, callerRole: 'cloud-nera' }
-        );
-        if (isStopped()) return;
+      const isPatrolLongTask = Boolean(task.long_task_id) && !row.pr_url && /巡检|patrol|接单|派单/i.test(`${task.title || ''}\n${task.body || ''}`);
+      const hasAcceptanceEvidence = Boolean(row.evidence_json && row.evidence_json !== 'null' && row.evidence_json !== '{}');
+      const requiresAcceptance = ((pp.node_kind === 'accept' || (pp.requires_acceptance != null ? Boolean(pp.requires_acceptance) : resolveRequiresAcceptance(task)))
+        && !isPatrolLongTask && pp.node_id !== 'cloud') || hasAcceptanceEvidence;
+      const targetEvent = (requiresAcceptance && row.outcome === 'done')
+        ? 'accepted'
+        : ((requiresAcceptance && ['failed', 'waiting_clarification'].includes(row.outcome))
+          ? 'rejected'
+          : ((!requiresAcceptance && row.outcome === 'done') ? 'skipped' : null));
+      const verdictKey = targetEvent ? `${id}:${targetEvent}` : null;
+      const alreadyEmitted = verdictKey && (
+        emittedAcceptance.has(verdictKey) || Boolean(
+          store.db.prepare("SELECT 1 FROM telemetry_events WHERE passport_id=? AND module='acceptance' AND event=? LIMIT 1").get(id, targetEvent)
+        )
+      );
+      if (!row.delivered_at && targetEvent && !alreadyEmitted) {
+        if (targetEvent === 'accepted') {
+          emittedAcceptance.add(verdictKey);
+          emitTelemetry({
+            task_id: task.id, passport_id: id, layer: 'core', module: 'acceptance',
+            event: 'accepted', status: 'idle',
+            payload: { verdict: 'accepted', pr_url: row.pr_url || null }
+          });
+        } else if (targetEvent === 'rejected') {
+          emittedAcceptance.add(verdictKey);
+          emitTelemetry({
+            task_id: task.id, passport_id: id, layer: 'core', module: 'acceptance',
+            event: 'rejected', status: 'error',
+            payload: { verdict: 'rejected', outcome: row.outcome, reason: String(row.summary || '').slice(0, 200) }
+          });
+        } else if (targetEvent === 'skipped') {
+          emittedAcceptance.add(verdictKey);
+          emitTelemetry({
+            task_id: task.id, passport_id: id, layer: 'core', module: 'acceptance',
+            event: 'skipped', status: 'idle',
+            payload: { verdict: 'skipped', reason: 'acceptance_not_required' }
+          });
+        }
       }
       row = read(id);
       if (row.outcome === 'done' && store.getPassport(id).status === 'revoked') return;
-      const watching = row.outcome === 'done' && task.id.startsWith('gh_') && row.pr_url && watchPr;
+      const shouldWatchPr = task.watch_pr != null ? Boolean(task.watch_pr) : task.id.startsWith('gh_');
+      const watching = row.outcome === 'done' && shouldWatchPr && row.pr_url && watchPr;
       if (watching) await withAbortDeadline(signal => watchPr(task, row, pp, { signal }), {
         signal: controller.signal, timeoutMs: deliveryTimeoutMs, timeoutCode: 'ci_registration_timeout'
       });
@@ -426,8 +445,44 @@ export function createTaskSettlement({
       }
       // Verification or control-plane updates can replace this result while an
       // external request is in flight. Never deliver its stale snapshot.
-      if (isStopped() || read(id)?.outcome !== row.outcome || store.getTask(task.id)?.version !== task.version
-        || store.getTask(task.id)?.status === 'cancelled') return;
+      const latestRow = read(id);
+      if (isStopped() || latestRow?.outcome !== row.outcome || store.getTask(task.id)?.version !== task.version
+        || store.getTask(task.id)?.status === 'cancelled') {
+        if (latestRow && latestRow.outcome !== row.outcome && requiresAcceptance && ['failed', 'waiting_clarification'].includes(latestRow.outcome)) {
+          const rejKey = `${id}:rejected`;
+          const rejExists = emittedAcceptance.has(rejKey) || Boolean(
+            store.db.prepare("SELECT 1 FROM telemetry_events WHERE passport_id=? AND module='acceptance' AND event='rejected' LIMIT 1").get(id)
+          );
+          if (!rejExists) {
+            emittedAcceptance.add(rejKey);
+            emitTelemetry({
+              task_id: task.id, passport_id: id, layer: 'core', module: 'acceptance',
+              event: 'rejected', status: 'error',
+              payload: { verdict: 'rejected', outcome: latestRow.outcome, reason: String(latestRow.summary || '').slice(0, 200) }
+            });
+          }
+        }
+        return;
+      }
+      if (!row.delivered_at && row.outcome === 'done' && (task.target_repo || task.source === 'infra_repair')) {
+        void extractRepoMemoriesFromSettlement({
+          store, task, passport: pp, row, fetchImpl, magpieUrl, magpieKey
+        }).catch(() => {});
+      }
+      if (!row.delivered_at && ['done', 'failed'].includes(row.outcome)) {
+        void runSettlementReflector({
+          store,
+          task,
+          passport: pp,
+          row,
+          memoryDir,
+          skillsRoot: skillsRoot || (memoryDir ? path.resolve(memoryDir, '..', '.agents', 'skills') : null),
+          fetchImpl,
+          magpieUrl,
+          magpieKey,
+          emitTelemetry
+        }).catch(() => {});
+      }
       const inbound =
         task.thread_id &&
         store.db
@@ -579,6 +634,15 @@ export function createTaskSettlement({
         if (error) result.summary += '\n' + (typeof error === 'string' ? error : JSON.stringify(error));
       }
       record(pp, result.outcome, result.summary, { pr_url: result.pr_url, evidence: msg.acceptance, artifacts: msg.artifacts });
+      if (result.outcome === 'done') {
+        const handoffs = extractHandoffBlocks([
+          msg.accept_report,
+          msg.handoff == null ? '' : JSON.stringify(msg.handoff)
+        ].filter(Boolean).join('\n'));
+        if (handoffs.length)
+          store.db.prepare('UPDATE tasks SET handoff_json=? WHERE id=?')
+            .run(JSON.stringify(handoffs.length === 1 ? handoffs[0] : handoffs), task.id);
+      }
       const ok = result.outcome === 'done';
       const isSuperseded = result.outcome === 'superseded';
       emitTelemetry({

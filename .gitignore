@@ -1,26 +1,59 @@
-node_modules/
+# 子目录是独立仓库，只有记忆、导航和工具进本仓库
+/*/
+!/memory/
+!/machines/
+!/tools/
+!/assistant/
+!/.agents/
+!/cloud/
+!/local/
+!/gateway/
+!/deploy/
+!/tests/
+!/nera_gate/
 
-# Local secrets and per-deployment config
-.env
-.env.*
-!.env.example
-
-# Runtime state
 cloud/data/
 .last_good_commit
-*.db
-*.db-journal
-*.db-wal
-*.db-shm
-memory/.nera-cloud-accept.log
-run/
-logs/
+node_modules/
+.env
+.env.*
+!*.env.example
 
-# Per-machine navigation and private data
+# 本机标识，每台机器不同
 .machine
-machines/*/local/
-machines/*/_archive/
 
-.DS_Store
+# 记忆索引（本机生成）
+memory/.index.db*
+
+# 本机私有资料与未推送工作的保留备份（不可当缓存清理）
+/machines/*/local/
+
+# 临时快照与运行产物
+.cache/
+.peek*.json
+.wr*.json
+
+# 生成的过程记录与临时文件，不写进仓库
+machines/*/_archive/
+machines/*/orca-sessions-*.md
+machines/*/codebuddy-sync.json
+*.db-journal
+.tl*
+.wl*
+.nodeprocs*
+.proclist*
+.migration-map.json
+.tmp-watch*
+
+# 本机第三方二进制（如 lark-cli 的固定版本），不进版本库
+/tools/lark-cli/
+
+# Python 字节码缓存
 __pycache__/
 *.pyc
+
+# 本机虚拟环境
+/.venv/
+
+# Nera 运行现场路径（本机）
+.nera-workspace

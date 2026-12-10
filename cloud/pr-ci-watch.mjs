@@ -5,11 +5,12 @@ const parsePr = value => String(value || '').match(/^https:\/\/github\.com\/([\w
 export function createPrCiWatcher({ store, request, notifyTask = () => {}, schedule = () => {},
   settleGithub = async () => {}, stopped = () => false, autoMerge = false, pollMs = 30000, timeoutMs = 30000,
   decideCiAction = null, decisionTimeoutMs = 15000, fetchImpl, magpieUrl, magpieKey,
+  brainToolBrokerFactory = null,
   allowNoCi = false, allowNoCiRepos = [], noCiGraceMs = 90000 } = {}) {
   const busy = new Map();
   const headSeenAt = new Map();
   const allowedNoCiSet = new Set((allowNoCiRepos || []).map(r => String(r || '').toLowerCase()).filter(Boolean));
-  const decide = decideCiAction || createNeraDecisions({ store, fetchImpl, magpieUrl, magpieKey }).decideCiAction;
+  const decide = decideCiAction || createNeraDecisions({ store, fetchImpl, magpieUrl, magpieKey, brainToolBrokerFactory }).decideCiAction;
   let closed = false;
   function start(task, row, pp) {
     if (!parsePr(row.pr_url)) throw new Error('invalid_pr_url');

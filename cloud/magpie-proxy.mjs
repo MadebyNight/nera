@@ -211,6 +211,31 @@ input[type="radio"]:checked,
 }
 ::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-thumb { background: var(--hig-control-border); border-radius: 999px; }
+@media (max-width: 768px) {
+  html, body { max-width: 100vw !important; overflow-x: hidden !important; }
+  .app, .layout, .shell, main, .main, .content, .container {
+    max-width: 100% !important; min-width: 0 !important;
+  }
+  .layout, .shell, .app {
+    display: flex !important; flex-direction: column !important; height: auto !important;
+  }
+  .sidebar:not([hidden]), aside#side:not([hidden]) {
+    width: 100% !important; max-width: 100% !important; min-width: 0 !important;
+    height: auto !important; position: static !important;
+    border-right: 0 !important; border-bottom: 0.5px solid var(--hig-glass-border) !important;
+    padding: 8px 10px !important;
+    display: flex !important; flex-direction: row !important; flex-wrap: nowrap !important;
+    overflow-x: auto !important; gap: 6px !important;
+  }
+  .sidebar *, aside#side * { white-space: nowrap; }
+  main, .main, .content { padding: 10px !important; }
+  .card, .panel, .box { padding: 12px !important; border-radius: 14px !important; }
+  table { display: block !important; width: 100% !important; overflow-x: auto !important; -webkit-overflow-scrolling: touch; }
+  .dialog, .popover, .sheet {
+    width: calc(100vw - 20px) !important; max-width: calc(100vw - 20px) !important;
+    max-height: calc(100dvh - 24px) !important; overflow-y: auto !important;
+  }
+}
 </style>`;
 
 export function injectNeraMagpieTheme(html) {

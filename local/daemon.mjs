@@ -607,6 +607,9 @@ export function createLocalDaemon(options = {}) {
         onStarted: details => {
           if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type:'task.started', passport_id:passport.id, task_id:passport.task_id, ...details }));
         },
+        onPhase: info => {
+          if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type:'task.phase', passport_id:passport.id, task_id:passport.task_id, ...info }));
+        },
         ...(options.runnerOptions || {})
       };
       const runner = runnerFactory(passport, runnerOpts);

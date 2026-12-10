@@ -9,3 +9,4 @@ for (const name of Object.keys(process.env)) {
 // Native desktop notifications are side effects. Tests opt in with an injected
 // execFile implementation instead of displaying popups on the developer's OS.
 process.env.NERA_NOTIFY_ENABLED = 'false';
+process.env.NERA_SIGNAL_BUS_ENABLED = 'false';

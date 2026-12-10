@@ -29,7 +29,8 @@ test('repository inspection and module identifiers never become a GitHub Issue a
     '查看仓库的目录和文件，分析架构。'
   ]) {
     assert.equal(requiresRepositoryTools('只读检查', body), true, body);
-    assert.equal(resolveMailboxTarget('cloud', '只读检查', body, []), 'cloud-worker', body);
+    assert.equal(resolveMailboxTarget('cloud', '只读检查', body, []), 'cloud', body);
+    assert.equal(resolveMailboxTarget('cloud-worker', '只读检查', body, []), 'cloud-worker', body);
   }
 });
 
@@ -63,8 +64,9 @@ test('actual Issue queries and writes still use the cloud Issue executor', () =>
 test('an explicit cloud repository task queues for a tool-capable cloud worker even while offline', () => {
   const ready = { node_id: 'CLOUD-WORKER', node_type: 'cloud-worker', online: true, execution_ready: true, last_seen: Date.now() };
   for (const nodes of [[], [ready], [{ ...ready, online: false }], [{ ...ready, last_seen: Date.now() - 60000 }], [{ ...ready, execution_ready: false }], [{ ...ready, max_workers: 1, active_workers: 1 }]]) {
-    assert.equal(resolveMailboxTarget('cloud', inspection.title, inspection.body, nodes), 'cloud-worker');
-    assert.equal(resolveMailboxTarget('auto', inspection.title, inspection.body, nodes), 'auto');
+    assert.equal(resolveMailboxTarget('cloud', inspection.title, inspection.body, nodes), 'cloud');
+    assert.equal(resolveMailboxTarget('cloud-worker', inspection.title, inspection.body, nodes), 'cloud-worker');
+    assert.equal(resolveMailboxTarget('auto', inspection.title, inspection.body, nodes), 'cloud');
     assert.equal(resolveMailboxTarget('local', inspection.title, inspection.body, nodes), 'local');
     assert.equal(resolveMailboxTarget('cloud', '翻译一句话', 'Translate hello into Chinese.', nodes), 'cloud');
   }
@@ -80,10 +82,10 @@ test('persisted cloud inspection tasks use a worker and never fall back to a too
     store, getNodes: () => nodes, lightWorker: { runTask: async () => { lightCalls++; } },
     sendToNode: (id, message) => { dispatched.push({ id, passport: message.passport }); return true; }
   });
-  const cloud = store.createTask({ ...inspection, source: 'mailbox', target_node: 'cloud', engine: 'cloud-light', model_group: 'group/nera-brain' });
-  const automatic = store.createTask({ ...inspection, source: 'mailbox', target_node: 'auto' });
-  const ready = { node_id: 'CLOUD-WORKER', node_type: 'cloud-worker', online: true, execution_ready: true, last_seen: Date.now(), max_workers: 2 };
-  for (const unavailable of [[], [{ ...ready, online: false }], [{ ...ready, last_seen: Date.now() - 60000 }], [{ ...ready, execution_ready: false }], [{ ...ready, active_workers: 2 }]]) {
+  const cloud = store.createTask({ ...inspection, source: 'mailbox', target_node: 'cloud-worker', engine: 'cloud-light', model_group: 'group/nera-brain' });
+  const automatic = store.createTask({ ...inspection, source: 'mailbox', target_node: 'cloud-worker' });
+  const ready = { node_id: 'CLOUD-WORKER', node_type: 'cloud-worker', online: true, execution_ready: true, last_seen: Date.now(), max_workers: 4 };
+  for (const unavailable of [[], [{ ...ready, online: false }], [{ ...ready, last_seen: Date.now() - 60000 }], [{ ...ready, execution_ready: false }], [{ ...ready, active_workers: 4 }]]) {
     nodes = unavailable;
     await scheduler.tick();
     assert.equal(lightCalls, 0);
@@ -91,9 +93,9 @@ test('persisted cloud inspection tasks use a worker and never fall back to a too
     assert.equal(store.getTask(cloud.id).status, 'queued');
     assert.equal(store.getTask(automatic.id).status, 'queued');
   }
-  assert.equal(store.getTask(cloud.id).engine, null);
-  assert.equal(store.getTask(cloud.id).model_group, null);
-  nodes = [{ node_id: 'CLOUD-WORKER', node_type: 'cloud-worker', online: true, execution_ready: true, last_seen: Date.now(), max_workers: 2 }];
+    assert.equal(store.getTask(cloud.id).engine, 'cloud-light');
+    assert.equal(store.getTask(cloud.id).model_group, 'group/nera-brain');
+    nodes = [{ node_id: 'CLOUD-WORKER', node_type: 'cloud-worker', online: true, execution_ready: true, last_seen: Date.now(), max_workers: 4 }];
   await scheduler.tick();
   assert.equal(lightCalls, 0);
   assert.equal(dispatched.length, 2);
@@ -110,13 +112,14 @@ test('cloud-only GitHub repository work sheds light defaults and preserves expli
   t.after(() => store.close());
   const dispatched = [];
   const tasks = [
-    store.createTask({ ...inspection, source: 'github_issue', target_node: 'cloud', priority: 0, engine: 'cloud-light', model_group: 'group/nera-brain' }),
-    store.createTask({ ...inspection, source: 'github_issue', target_node: 'cloud', engine: 'claude-team', model_group: 'group/coding-heavy' }),
+    store.createTask({ ...inspection, source: 'github_issue', target_node: 'cloud-worker', priority: 0, engine: 'cloud-light', model_group: 'group/nera-brain' }),
+    store.createTask({ ...inspection, source: 'github_issue', target_node: 'cloud-worker', engine: 'claude-team', model_group: 'group/coding-heavy' }),
     store.createTask({ ...inspection, source: 'mailbox', target_node: 'cloud-worker', engine: 'cloud-light', model_group: 'group/nera-brain' })
   ];
   const scheduler = createScheduler({
     store,
-    getNodes: () => [{ node_id: 'CLOUD-WORKER', node_type: 'cloud-worker', online: true, last_seen: Date.now(), max_workers: 3 }],
+    maxRepoConcurrency: 0,
+    getNodes: () => [{ node_id: 'CLOUD-WORKER', node_type: 'cloud-worker', online: true, last_seen: Date.now(), max_workers: 10 }],
     lightWorker: { runTask: async () => assert.fail('repository work reached the light worker') },
     sendToNode: (_id, message) => { dispatched.push(message.passport); return true; }
   });

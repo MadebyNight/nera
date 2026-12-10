@@ -1,164 +1,55 @@
-# 架构与协议
+# Nera 全链路架构与端到端状态机
 
-本文是脱敏后的实现说明，覆盖存储模型、HTTP / MCP 契约、节点 WebSocket 协议与门禁流程。
+本文档描述 `MadebyNight/agent-memory` 当前（Nera Control Plane + Local Daemon/Runner）的端到端状态机、核心模块边界与关键运行契约。
 
-## 1. 存储层
+## 1. 系统分层
 
-运行态统一存 SQLite（WAL 模式），路径由 `NERA_DB_PATH` 指定，默认 `cloud/data/nera.db`。
-`memory/` 只作为云端写回长期记忆时的目录锁，不存高频状态。
+1. **接入层（Ingress）**
+   - **Web MCP / Mailbox**（`cloud/routes/mcp.mjs`, `cloud/routes/tasks.mjs`）：Stateless Streamable HTTP `POST /mcp`（`GET`/`DELETE /mcp` 显式返回 `405 Allow: POST`），支持 `send_to_nera`、`check_nera_inbox`、`ack_nera_inbox`、长期任务管理与只读仓库检索（`repo_search` / `repo_read` / `get_task_artifacts`）。
+   - **GitHub Issue 事件池**（`cloud/routes/webhooks.mjs`, `cloud/issue-ingress.mjs`）：接收 `issues` / `issue_comment` / `pull_request` Webhook，经两阶段门禁（L1/L2）与研究/自动修单流程后入队。
+2. **核心不变层（Core）**
+   - **门禁与自动修单**（`nera_gate/runner.mjs`, `cloud/issue-ingress.mjs`）：默认 `maxRepairAttempts = 1`；当 L2 门禁返回 `product_questions` 非空时直接转 `状态：待澄清` 交由人工答复，不自动修单；仅技术/格式缺漏触发 `gate_repair`。
+   - **权重与并发调度器**（`cloud/scheduler.mjs`）：
+     - 槽位权重 `taskSlotCost(task, workspaceMode)`：重编码（`group/coding-heavy` 或需独立验收任务）占 `3` 槽位；普通 `repository` 任务占 `2` 槽位；`host` / `infra_repair` 占 `1` 槽位。
+     - 空节点保底：当节点 `occupiedSlots === 0` 且处于在线就绪状态时，即使 `max_workers < cost` 也允许接 1 个重任务，避免永久饿死。
+     - 单仓库并发上限：`NERA_MAX_REPO_CONCURRENCY`（默认 `2`），限制同一 `target_repo` 同时处于 `dispatched` / `running` / `accepting` 的任务数。
+   - **仓库级长期记忆**（`cloud/repo-memory.mjs`, `cloud/db.mjs` `repo_memories`）：按 `(repo, category, fact_key)` 沉淀 `build_test` / `env_quirk` / `arch_rule` / `failure_pit`（单条 `<= 200` 字，每仓库上限 `20` 条），并在组装仓库任务 Prompt 时注入 `## Repository Memory`（`<= 1500` 字）。
+   - **验收裁决**（`local/runner.mjs`, `cloud/task-settlement.mjs`）：本地独立验收阶段（`verifying` / `rework`）与云端 `evaluateWorkerResult()` 统一向核心层 `acceptance` 节点上报 `accepted` / `rejected` / `skipped` 遥测。
+3. **协议与执行层（Protocol / Gateway / Execution）**
+   - `cloud-light`（`cloud/light-worker.mjs`）：云端直出轻量对话与只读分析，不占本地 Worker。
+   - `claude-p` / `claude-team`（`local/daemon.mjs`, `local/runner.mjs`）：通过 WebSocket `/ws/node`（`cloud/ws-nodes.mjs`）下发限时/限额 Passport，支持 `repository`（独立 worktree + 独立验收）与 `host`（主机直跑）两种模式。
+4. **交付与监控台（Delivery / Console）**
+   - `cloud/github-helpers.mjs` + `cloud/pr-ci-watch.mjs`：PR 一致性校验、Issue 评论与状态标签同步、CI 巡检。
+   - `cloud/topology-page.mjs` + `cloud/static/topology.{css,js}`：全链路拓扑监控台与 SSE 实时事件流。
 
-### `tasks`
-
-统一收敛邮箱小需求与 GitHub Issue 复杂任务。
-
-| 列 | 说明 |
-|---|---|
-| `id` | `mbx_*` / `gh_<owner>_<repo>_<n>` / `gate_*` |
-| `source` | `mailbox` / `github_issue` / `self_iter` |
-| `external_ref` | Issue URL 或邮件 Message-ID |
-| `priority` | 0 = P0，1 = P1，2 = P2 |
-| `target_node` | `cloud` / `local` |
-| `engine` | `cloud-light` / `claude-p` / `claude-team` |
-| `status` | `queued` → `dispatched` → `running` → `accepting` → `done` / `failed` |
-
-### `passports`
-
-一次任务一张限时、限 Token 的执行凭证。网关在每次模型调用前校验状态、过期时间、任务归属与预算。
-
-### `mailbox_messages`
-
-虚拟邮箱的入站 / 出站消息，按 `thread_id` 聚合会话。
-
-### `telemetry_events`
-
-全链路事件（`core` / `protocol` / `gateway` / `execution` / `ingress` / `delivery`），保留 7 天，
-通过 SSE 推送。
-
-### `nodes`
-
-设备注册、token 哈希、在线状态、并发上限与最后心跳。
-
-## 2. HTTP API
-
-默认监听 `127.0.0.1:8787`。除 Webhook 外，所有 `/api/*` 与 `/mcp` 都要求
-`Authorization: Bearer <NERA_API_TOKEN>`。
-
-控制台 2FA 由 `NERA_TOTP_ENABLED` 控制，默认关闭。关闭时 `/`、`/nodes` 用 Bearer 或
-`?token=` 访问，首次带 token 会种 4 小时 session cookie；开启时走 TOTP 登录页。
-
-| 方法与路径 | 用途 |
-|---|---|
-| `POST /mcp` | JSON-RPC：`send_to_nera`、`check_nera_inbox` |
-| `POST /api/mailbox/send` | 投递任务 `{ thread_id?, channel, sender, subject, content, target_node? }` |
-| `GET /api/mailbox/inbox` | `?thread_id=&unread_only=` |
-| `POST /api/webhooks/github` | `X-Hub-Signature-256` 验签，接收 `issues` / `issue_comment` |
-| `POST /api/telemetry/ingest` | 遥测上报 |
-| `GET /api/console/stream` | SSE：`snapshot` / `telemetry` / `nodes` |
-| `GET /api/console/snapshot` | 首屏快照 |
-| `GET /api/console/tasks/:id/trace` | 单任务全链路轨迹 |
-| `GET /api/passports/:id` | Passport 状态（网关内部使用） |
-| `GET /health` | 健康检查 |
-| `GET /install.sh` `/install.ps1` | 节点安装脚本 |
-| `POST /api/nodes/provision` | 签发节点 Token 与安装命令 |
-| `DELETE /api/nodes/:id` | 吊销节点，可选远程卸载 |
-
-## 3. 节点 WebSocket
-
-`wss://<host>/ws/node`，Header 带 `X-Node-Id` 与 `Authorization: Bearer <node token>`。
-本地 daemon 指数退避重连（1s → 2s → 4s → 最大 30s）。
-
-### 本地 → 云端
-
-```json
-{
-  "type": "node.heartbeat",
-  "node_id": "dev-node",
-  "active_workers": 0,
-  "max_workers": 6,
-  "os": "darwin",
-  "work_dir": "/Users/you/workspaces",
-  "idle_seconds": 1200,
-  "is_idle_ready": true,
-  "running_passports": []
-}
-```
-
-```json
-{
-  "type": "task.result",
-  "passport_id": "pp_...",
-  "task_id": "gh_...",
-  "status": "completed",
-  "pr_url": "https://github.com/MadebyNight/demo-app/pull/18",
-  "accept_report": "...",
-  "exit_code": 0
-}
-```
-
-### 云端 → 本地
-
-```json
-{
-  "type": "task.dispatch",
-  "passport": {
-    "id": "pp_...",
-    "task_id": "gh_...",
-    "engine": "claude-p",
-    "model_group": "group/coding-fast",
-    "repo_url": "https://github.com/MadebyNight/demo-app.git",
-    "base_branch": "main",
-    "worktree_branch": "nera/gh_...",
-    "prompt": "...",
-    "max_duration_sec": 1800,
-    "max_tokens": 500000
-  }
-}
-```
-
-另有 `task.result.ack`（确认结果、可选清理 worktree）、`task.abort`、`node.uninstall`。
-
-## 4. 调度规则
-
-1. `target_node=cloud` 的任务直接交给 `cloud-light`。
-2. 本地任务只派给心跳 30 秒内、`active_workers < max_workers` 的节点。
-3. 节点闲置超过 900 秒且无运行任务时，P2 与长任务走 `group/idle-bg`。
-4. 高峰只派 P0/P1 且非长期挂载任务。
-5. 每次派发签发 Passport，写 `dispatched` 并推送遥测。
-
-## 5. 门禁（nera_gate）
-
-1. **解析**：从 Issue 正文提取 `nera-meta`（`target_repo` 必填，`base_branch` 可选）、`## Proposal`
-   与 `## Spec Delta: <module>`，计算正文 SHA-256 作为内容版本。
-2. **L1**：在独立临时目录生成最小 `openspec/` 结构，执行
-   `openspec validate issue-<n> --strict`。目标仓库不需要预装 OpenSpec。
-3. **L2**：只读浅克隆目标仓库，组装 constitution（可选）、Proposal、delta、现有 spec、目录树与
-   被引用文件片段，交给模型按固定 JSON Schema 审计：
-   `constitution_violations` / `codebase_conflicts` / `missing_tech_research` / `product_questions`。
-   任一数组非空即 `reject`。
-4. **回写**：按结果打 `gate:needs-fix` / `gate:needs-clarification` / `ready-for-dev`，评论说明原因；
-   失败可发 SMTP 通知。
-
-标签定义在 `nera_gate/labels.json`。
-
-## 6. 模型网关
-
-`gateway/nera-proxy.mjs` 位于应用与 Magpie 之间：
-
-1. 读取 `X-Nera-Passport-Id` / `X-Nera-Task-Id`，向控制面校验状态、过期、预算与任务归属。
-2. 校验失败返回 `429`。
-3. 转发请求，解析 JSON 或 SSE 的 usage。
-4. 把 Token 用量上报 `/api/telemetry/ingest`。
-
-`gateway/nera-telemetry.middleware.js` 提供 Magpie 侧的等价 Hook。
-
-## 7. 目录与运行角色
+## 2. 端到端任务状态机
 
 ```text
-cloud/      控制面（无状态进程 + SQLite）
-gateway/    模型代理与可选的 2FA 门禁
-local/      执行节点（每个 Passport 一个 worktree）
-nera_gate/  门禁 worker
-deploy/     systemd / Caddy / OpenAPI
-tests/      回归与端到端
-tools/      共享视觉规范
+[Ingress: MCP / Mailbox / GitHub Gate]
+   │
+   ▼
+queued ──(gate_repair / gate_research)──► [门禁研究/修单] ──► 状态：待澄清 (waiting_clarification)
+   │
+   │ (scheduler.tick: 槽位权重 + 仓库并发上限 + 节点健康度)
+   ▼
+dispatched ──(node task.started)──► running
+   │                                  │
+   │                                  ├──(requires_acceptance)──► accepting (verifying / rework)
+   │                                  │
+   ▼                                  ▼
+[cloud-light / local runner] ──► task.result ──► settlement.receive() / evaluateWorkerResult()
+                                                      │
+          ┌───────────────────────────────────────────┼───────────────────────────────────┐
+          ▼                                           ▼                                   ▼
+        done                                waiting_clarification                failed / retry_pending
+   (accepted / skipped)                        (rejected / PR 不一致)             (execution recovery:
+   └─► 异步提炼 repo_memories                                                      reroute / infra_repair)
 ```
+
+## 3. 路由与模块拆分（`cloud/`）
+
+- `cloud/server.mjs`：控制面装配、静态/鉴权入口、生命周期 `start()` / `stop()`。
+- `cloud/routes/{nodes,webhooks,mcp,tasks}.mjs`：按职责拆分的 HTTP / SSE / MCP 路由处理器。
+- `cloud/ws-nodes.mjs`：`/ws/node` 与 `/_magpie` WebSocket 升级、心跳与 `task.result` / `task.phase` 消息处理。
+- `cloud/github-helpers.mjs`：GitHub App JWT / Token 解析、Webhook 验签与 PR/Issue 交付逻辑。
+- `cloud/static/topology.{css,js}`：监控台前端样式与交互脚本（由 `cloud/topology-page.mjs` 内联渲染）。

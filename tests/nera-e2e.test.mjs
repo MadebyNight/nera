@@ -56,7 +56,7 @@ test('node execution completion precedes memory and mailbox delivery for both de
     await waitFor(() => server.store.getTaskTrace(task.id).events.some(event => event.module === 'mailbox-inbox'));
     const trace = server.store.getTaskTrace(task.id);
     const executionIndex = trace.events.findIndex(event => event.layer === 'execution' && event.event === 'completed');
-    const memoryIndex = trace.events.findIndex(event => event.module === 'memory');
+    const memoryIndex = trace.events.findIndex(event => event.module === 'acceptance' || event.module === 'memory');
     const inboxIndex = trace.events.findIndex(event => event.module === 'mailbox-inbox');
     assert.ok(executionIndex >= 0 && executionIndex < memoryIndex);
     assert.ok(memoryIndex < inboxIndex);
@@ -377,10 +377,11 @@ test('DoD-4: Concurrency cap (6 workers) and idle-ready group/idle-bg routing', 
   for (let i = 1; i <= 7; i++) {
     server.store.createTask({
       id: `t_cap_${i}`,
-      source: 'github_issue',
+      source: 'mailbox',
       title: `Task ${i}`,
       body: 'Body',
       priority: 1,
+      workspace_mode: 'host',
       target_node: 'local',
       status: 'queued'
     });
@@ -402,7 +403,7 @@ test('DoD-4: Concurrency cap (6 workers) and idle-ready group/idle-bg routing', 
 
   // Resolve all 7
   while (deferredResolvers.length) deferredResolvers.shift()();
-  await waitFor(() => Array.from({length:6},(_,i)=>server.store.getTask('t_cap_'+(i+1)).status).every(status=>status==='waiting_clarification'));
+  await waitFor(() => Array.from({length:6},(_,i)=>server.store.getTask('t_cap_'+(i+1)).status).every(status=>status==='done'));
   await server.scheduler.tick();
   await waitFor(() => deferredResolvers.length > 0);
   while (deferredResolvers.length) deferredResolvers.shift()();
@@ -696,10 +697,11 @@ test('Review fixes: fail-closed auth, schema 400, forged task.result, double-tic
   for (let i = 1; i <= 8; i++) {
     server.store.createTask({
       id: `t_dbl_${i}`,
-      source: 'github_issue',
+      source: 'mailbox',
       title: `Dbl ${i}`,
       body: 'Body',
       priority: 1,
+      workspace_mode: 'host',
       target_node: 'local',
       status: 'queued'
     });
@@ -928,7 +930,7 @@ test('Review fixes: fail-closed auth, schema 400, forged task.result, double-tic
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer sec-tok' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' })
   })).json();
-  assert.deepEqual(mcpTools.result.tools.map((x) => x.name), ['send_to_nera', 'check_nera_inbox', 'ack_nera_inbox', 'list_nera_long_tasks', 'get_nera_long_task', 'manage_nera_long_task', 'get_task_artifacts', 'repo_search', 'repo_read', 'get_nera_status']);
+  assert.deepEqual(mcpTools.result.tools.map((x) => x.name), ['send_to_nera', 'check_nera_inbox', 'ack_nera_inbox', 'list_nera_long_tasks', 'get_nera_long_task', 'manage_nera_long_task', 'get_task_artifacts', 'repo_search', 'repo_read', 'get_nera_status', 'validate_openspec', 'upsert_task_issue']);
   const statusRpc = await (await fetch(`${baseUrl}/mcp`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer sec-tok' },

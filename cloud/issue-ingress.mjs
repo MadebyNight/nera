@@ -21,9 +21,25 @@ export function createIssueIngress({
   longTasks = null,
   notifyTask = () => {},
   onPrEvent = () => {},
-  maxRepairAttempts = 0,
-  fetchIssue = null
+  maxRepairAttempts = 1,
+  fetchIssue = null,
+  allowedRepos = process.env.NERA_ALLOWED_REPOS || '',
+  allowedAuthors = process.env.NERA_ALLOWED_AUTHORS || '',
+  gateMode = process.env.NERA_GATE_MODE || 'strict'
 }) {
+  const effectiveGateMode = ['strict', 'triage', 'off'].includes(String(gateMode).toLowerCase())
+    ? String(gateMode).toLowerCase()
+    : 'strict';
+  const parseAllowlist = value => new Set((Array.isArray(value) ? value : String(value || '').split(','))
+    .map(entry => String(entry).trim().toLowerCase()).filter(Boolean));
+  const permittedRepos = parseAllowlist(allowedRepos);
+  const permittedAuthors = parseAllowlist(allowedAuthors);
+  function ingressRejection(repo, issue, payload) {
+    const author = String(issue?.user?.login || payload?.comment?.user?.login || '').toLowerCase();
+    if (permittedRepos.size && !permittedRepos.has(String(repo || '').toLowerCase())) return 'repo_not_allowed';
+    if (permittedAuthors.size && !permittedAuthors.has(author)) return 'author_not_allowed';
+    return null;
+  }
   function cancelPendingTask(taskId) {
     if (!taskId) return;
     const t = store.getTask(taskId);
@@ -376,7 +392,10 @@ export function createIssueIngress({
           l2_rejected: 'waiting_clarification',
           upstream_unavailable: 'retry_pending'
         }[result.stage] || 'retry_pending';
-      if ((status === 'gate_failed' || status === 'waiting_clarification') && maxRepairAttempts > 0 && (revision.auto_repair_attempts || 0) < maxRepairAttempts) {
+      const hasProductQuestions = Array.isArray(result.l2Result?.product_questions) && result.l2Result.product_questions.length > 0;
+      const hasConstitutionViolations = Array.isArray(result.l2Result?.constitution_violations) && result.l2Result.constitution_violations.length > 0;
+      const needsHumanDecision = hasProductQuestions || hasConstitutionViolations || ['ask_human', 'research'].includes(result.l2Result?.verdict);
+      if ((status === 'gate_failed' || status === 'waiting_clarification') && !needsHumanDecision && maxRepairAttempts > 0 && (revision.auto_repair_attempts || 0) < maxRepairAttempts) {
         const repairAttempt = (revision.auto_repair_attempts || 0) + 1;
         const repairId = 'repair_' + id + '_' + hash.slice(0, 12) + '_' + repairAttempt;
         const repoInfo = getTaskRepository({ title: issue.title, body: issue.body, external_ref: issue.html_url });
@@ -454,6 +473,17 @@ export function createIssueIngress({
     if (!issue || !Number.isInteger(issue.number) || !payload.repository?.full_name) return;
     const repo = payload.repository.full_name;
     if (issue.pull_request) return;
+    // Optional allowlists are checked after HMAC verification and before any
+    // task row is created or mutated.
+    const rejection = ingressRejection(repo, issue, payload);
+    if (rejection) {
+      emitTelemetry({
+        task_id: 'gh_' + repo.replace('/', '_') + '_' + issue.number,
+        layer: 'ingress', module: 'github-webhook', event: 'webhook_rejected', status: 'error',
+        payload: { repo, issue: issue.number, reason: rejection, author: issue.user?.login || null }
+      });
+      return;
+    }
     const action = payload.action;
     if (event === 'issue_comment') {
       if (
@@ -501,6 +531,33 @@ export function createIssueIngress({
       && lastGate?.stage === 'passed'
       && lastGate?.body_hash === digest(issue.body);
     if (!staleGatePending && labelNames(enriched).includes('gate:pending') && issue.state !== 'closed' && action !== 'closed') {
+      if (effectiveGateMode === 'off') {
+        updateIssue({ ...enriched, labels: (enriched.labels || []).filter(l => (typeof l === 'string' ? l : l?.name) !== 'gate:pending') }, repo, 'gate_passed');
+        return;
+      }
+      if (effectiveGateMode === 'triage') {
+        const triageId = 'triage_' + repo.replace('/', '_') + '_' + issue.number;
+        const ref = issue.html_url || 'https://github.com/' + repo + '/issues/' + issue.number;
+        const repoInfo = getTaskRepository({ title: issue.title, body: issue.body, external_ref: ref });
+        const existingTriage = store.getTask(triageId);
+        if (!existingTriage) {
+          store.createTask({
+            id: triageId,
+            source: 'github_issue',
+            external_ref: ref,
+            target_node: 'cloud',
+            target_repo: repoInfo.repo || repo,
+            base_branch: repoInfo.base_branch || issue.default_branch || null,
+            requires_acceptance: 0,
+            title: '[Triage] ' + (issue.title || 'Issue #' + issue.number),
+            body: `GitHub Issue ${repo}#${issue.number} (${ref})\n\n请评估该 Issue 需求复杂度：可直接用 graph_mutate 派生 exec 子任务（或跨节点 DAG），若涉及重大架构/OpenSpec 规范可先派生 node_kind='spec_audit' 门禁节点。\n\n${issue.body || ''}`,
+            status: 'queued'
+          });
+          emitTelemetry({ task_id: triageId, layer: 'ingress', module: 'github-webhook', event: 'triage_routed', status: 'running', payload: { repo, issue: issue.number } });
+          schedule();
+        }
+        return;
+      }
       updateIssue(enriched, repo, action);
       audit(enriched, repo, { forceReaudit: isHumanClarificationReply }).catch((error) => console.error('[nera-gate]', error.message));
       return;

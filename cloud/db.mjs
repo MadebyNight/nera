@@ -57,6 +57,13 @@ CREATE TABLE IF NOT EXISTS passports (
   expires_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS task_dependencies (
+  task_id TEXT NOT NULL REFERENCES tasks(id),
+  depends_on TEXT NOT NULL REFERENCES tasks(id),
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY(task_id, depends_on)
+);
+
 CREATE TABLE IF NOT EXISTS mailbox_messages (
   id TEXT PRIMARY KEY,
   thread_id TEXT NOT NULL,
@@ -133,6 +140,18 @@ CREATE TABLE IF NOT EXISTS pr_watches (
 CREATE TABLE IF NOT EXISTS github_activity (
   event_key TEXT PRIMARY KEY, task_id TEXT NOT NULL, body TEXT, happened_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS repo_memories (
+  id TEXT PRIMARY KEY,
+  repo TEXT NOT NULL,
+  category TEXT NOT NULL,
+  fact_key TEXT NOT NULL,
+  content TEXT NOT NULL,
+  evidence_task_id TEXT,
+  confidence INTEGER DEFAULT 1,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(repo, category, fact_key)
+);
+CREATE INDEX IF NOT EXISTS idx_repo_memories_repo ON repo_memories(repo, confidence DESC, updated_at DESC);
 ${GITHUB_RUNS_SQL}
 ${GITHUB_STEPS_SQL}
 CREATE TABLE IF NOT EXISTS github_job_retries (
@@ -169,6 +188,42 @@ CREATE TABLE IF NOT EXISTS long_task_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT, long_task_id TEXT NOT NULL REFERENCES long_tasks(id),
   action TEXT NOT NULL, detail_json TEXT, request_key TEXT UNIQUE, created_at INTEGER NOT NULL
 );
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+  source_id UNINDEXED,
+  source_type UNINDEXED,
+  repo,
+  category,
+  title,
+  content,
+  tokenize = 'unicode61'
+);
+CREATE TABLE IF NOT EXISTS skill_candidates (
+  pattern_key TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  trigger_hint TEXT NOT NULL,
+  task_ids_json TEXT NOT NULL DEFAULT '[]',
+  sample_steps_json TEXT NOT NULL DEFAULT '[]',
+  distinct_repos_json TEXT NOT NULL DEFAULT '[]',
+  draft_path TEXT,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS signal_events (
+  id TEXT PRIMARY KEY,
+  dedupe_key TEXT UNIQUE NOT NULL,
+  source TEXT NOT NULL,
+  repo TEXT,
+  trust_level TEXT NOT NULL DEFAULT 'trusted',
+  payload_json TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  result_task_id TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_signal_events_pending ON signal_events(status, next_attempt, created_at);
+CREATE INDEX IF NOT EXISTS idx_task_dependencies_upstream ON task_dependencies(depends_on);
 CREATE INDEX IF NOT EXISTS idx_supervision_passport ON task_supervisions(passport_id, requested_at DESC);
 CREATE INDEX IF NOT EXISTS idx_task_results_pending ON task_results(delivered_at, next_attempt);
 CREATE INDEX IF NOT EXISTS idx_tasks_status_prio ON tasks(target_node, status, priority, created_at);
@@ -243,11 +298,11 @@ export function openDatabase(dbPath = process.env.NERA_DB_PATH || DEFAULT_DB_PAT
   try { db.exec('ALTER TABLE nodes ADD COLUMN configured_max_workers INTEGER;'); } catch {}
   try { db.exec('ALTER TABLE nodes ADD COLUMN display_name TEXT;'); } catch {}
   const additions = {
-    tasks: { target_repo: 'TEXT', base_branch: 'TEXT', base_commit: 'TEXT', workspace_mode: 'TEXT', task_scope: 'TEXT', ci_context: 'TEXT', ci_fix_attempts: 'INTEGER NOT NULL DEFAULT 0', recovery_attempts: 'INTEGER NOT NULL DEFAULT 0', avoid_nodes: "TEXT NOT NULL DEFAULT '[]'", excluded_nodes: "TEXT NOT NULL DEFAULT '[]'", recovery_context: 'TEXT', infra_error_key: 'TEXT', max_attempts: 'INTEGER', version: 'INTEGER NOT NULL DEFAULT 1', next_run_at: 'INTEGER NOT NULL DEFAULT 0', issue_updated_at: 'TEXT', long_task_id: 'TEXT', long_task_round: 'INTEGER', long_task_context: 'TEXT' },
+    tasks: { target_repo: 'TEXT', base_branch: 'TEXT', base_commit: 'TEXT', workspace_mode: 'TEXT', task_scope: 'TEXT', ci_context: 'TEXT', ci_fix_attempts: 'INTEGER NOT NULL DEFAULT 0', recovery_attempts: 'INTEGER NOT NULL DEFAULT 0', avoid_nodes: "TEXT NOT NULL DEFAULT '[]'", excluded_nodes: "TEXT NOT NULL DEFAULT '[]'", recovery_context: 'TEXT', infra_error_key: 'TEXT', max_attempts: 'INTEGER', version: 'INTEGER NOT NULL DEFAULT 1', next_run_at: 'INTEGER NOT NULL DEFAULT 0', issue_updated_at: 'TEXT', long_task_id: 'TEXT', long_task_round: 'INTEGER', long_task_context: 'TEXT', root_task_id: 'TEXT', parent_task_id: 'TEXT', graph_depth: 'INTEGER NOT NULL DEFAULT 0', pivot_count: 'INTEGER NOT NULL DEFAULT 0', handoff_json: 'TEXT', preferred_runtime: 'TEXT', autonomy_mode: 'TEXT', node_kind: "TEXT NOT NULL DEFAULT 'exec'", node_selector_json: 'TEXT', requires_acceptance: 'INTEGER', watch_pr: 'INTEGER' },
     pr_watches: { decision_attempts: 'INTEGER NOT NULL DEFAULT 0', pending_update_head: 'TEXT' },
     task_results: { recovery_json: 'TEXT' },
     gate_revisions: { auto_research_attempts: 'INTEGER NOT NULL DEFAULT 0', research_context: "TEXT NOT NULL DEFAULT ''", research_task_id: 'TEXT', l2_json: 'TEXT', auto_repair_attempts: 'INTEGER NOT NULL DEFAULT 0', repair_task_id: 'TEXT' },
-    passports: { repo_url: 'TEXT', base_branch: 'TEXT', base_commit: 'TEXT', workspace_mode: 'TEXT', task_version: 'INTEGER', control_version: 'INTEGER' },
+    passports: { repo_url: 'TEXT', base_branch: 'TEXT', base_commit: 'TEXT', workspace_mode: 'TEXT', task_version: 'INTEGER', control_version: 'INTEGER', autonomy_mode: 'TEXT', soft_token_budget: 'INTEGER', node_kind: "TEXT NOT NULL DEFAULT 'exec'", requires_acceptance: 'INTEGER' },
     mailbox_messages: { receipt_key: 'TEXT' }
   };
   for (const [table, columns] of Object.entries(additions)) {
@@ -257,6 +312,9 @@ export function openDatabase(dbPath = process.env.NERA_DB_PATH || DEFAULT_DB_PAT
     }
   }
   migrateGithubExecutionSchema(db);
+  db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_root ON tasks(root_task_id, graph_depth)');
+  db.exec('CREATE TABLE IF NOT EXISTS task_dependencies (task_id TEXT NOT NULL REFERENCES tasks(id), depends_on TEXT NOT NULL REFERENCES tasks(id), created_at INTEGER NOT NULL, PRIMARY KEY(task_id, depends_on))');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_task_dependencies_upstream ON task_dependencies(depends_on)');
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_mailbox_receipt ON mailbox_messages(receipt_key) WHERE receipt_key IS NOT NULL');
   // Legacy gate runs used 'done' for both an accepted proposal and an L2 rejection.
   // Keep the original timestamp and immutable history. Correct only a matching final
@@ -333,6 +391,21 @@ export class NeraStore {
     this.db.prepare('UPDATE tasks SET recovery_attempts=?,avoid_nodes=?,excluded_nodes=?,recovery_context=?,infra_error_key=?,max_attempts=? WHERE id=?')
       .run(input.recovery_attempts ?? 0, JSON.stringify(input.avoid_nodes || []), JSON.stringify(input.excluded_nodes || []),
         input.recovery_context ?? null, input.infra_error_key ?? null, input.max_attempts ?? null, id);
+    if (input.root_task_id != null || input.parent_task_id != null || input.graph_depth != null
+      || input.pivot_count != null || input.handoff_json != null || input.preferred_runtime != null
+      || input.autonomy_mode != null || input.node_kind != null || input.node_selector_json != null
+      || input.node_selector != null || input.requires_acceptance !== undefined || input.watch_pr !== undefined) {
+      const selectorJson = input.node_selector_json != null
+        ? (typeof input.node_selector_json === 'string' ? input.node_selector_json : JSON.stringify(input.node_selector_json))
+        : (input.node_selector != null ? (typeof input.node_selector === 'string' ? input.node_selector : JSON.stringify(input.node_selector)) : null);
+      const reqAcc = input.requires_acceptance == null ? null : (input.requires_acceptance ? 1 : 0);
+      const watchPr = input.watch_pr == null ? null : (input.watch_pr ? 1 : 0);
+      this.db.prepare(`UPDATE tasks SET root_task_id=?,parent_task_id=?,graph_depth=?,pivot_count=?,handoff_json=?,
+        preferred_runtime=?,autonomy_mode=?,node_kind=?,node_selector_json=?,requires_acceptance=?,watch_pr=? WHERE id=?`)
+        .run(input.root_task_id ?? null, input.parent_task_id ?? null, input.graph_depth ?? 0,
+          input.pivot_count ?? 0, input.handoff_json == null ? null : (typeof input.handoff_json === 'string' ? input.handoff_json : JSON.stringify(input.handoff_json)),
+          input.preferred_runtime ?? null, input.autonomy_mode ?? null, input.node_kind || 'exec', selectorJson, reqAcc, watchPr, id);
+    }
     return this.getTask(id);
   }
 
@@ -520,8 +593,10 @@ export class NeraStore {
       now,
       expiresAt
     );
-    this.db.prepare('UPDATE passports SET repo_url=?,base_branch=?,base_commit=?,workspace_mode=?,task_version=?,control_version=3 WHERE id=?')
-      .run(input.repo_url ?? null, input.base_branch ?? null, input.base_commit ?? null, input.workspace_mode ?? null, this.getTask(input.task_id)?.version || 1, id);
+    this.db.prepare('UPDATE passports SET repo_url=?,base_branch=?,base_commit=?,workspace_mode=?,task_version=?,control_version=3,autonomy_mode=?,soft_token_budget=?,node_kind=?,requires_acceptance=? WHERE id=?')
+      .run(input.repo_url ?? null, input.base_branch ?? null, input.base_commit ?? null, input.workspace_mode ?? null,
+        this.getTask(input.task_id)?.version || 1, input.autonomy_mode ?? null, input.soft_token_budget ?? null,
+        input.node_kind || 'exec', input.requires_acceptance == null ? null : (input.requires_acceptance ? 1 : 0), id);
     this.db.exec('RELEASE issue_passport');
     } catch (error) {
       this.db.exec('ROLLBACK TO issue_passport; RELEASE issue_passport');

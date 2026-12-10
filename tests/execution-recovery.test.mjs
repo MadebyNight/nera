@@ -30,7 +30,7 @@ function fixture(t, options = {}) {
     recoveryTimeoutMs: options.recoveryTimeoutMs });
   t.after(() => { settlement.stop(); store.close(); fs.rmSync(root, { recursive: true, force: true }); });
   function task(extra = {}) {
-    const task = store.createTask({ source: 'mailbox', thread_id: 'mail-thread', target_node: 'auto', workspace_mode: 'repository',
+    const task = store.createTask({ source: 'mailbox', thread_id: 'mail-thread', target_node: 'local', workspace_mode: 'repository',
       target_repo: 'Fixture/board', title: 'Inspect source code', body: 'Read source.mjs and report actual findings.', status: 'running', ...extra });
     const pp = store.createPassport({ task_id: task.id, node_id: 'LINUX-NODE', engine: 'claude-p', model_group: 'fixture', status: 'active' });
     return { task, pp };
@@ -128,7 +128,7 @@ test('hung execution decisions fall back promptly and scheduler respects both av
   const { task, pp } = f.task({ target_node: 'local' });await f.settlement.receive(pp, failure);
   assert.equal(f.store.getTask(task.id).status, 'queued');
   const dispatches = [];
-  f.store.createTask({ source: 'mailbox', target_node: 'auto', workspace_mode: 'host', title: 'Host check', body: 'Check hostname',
+  f.store.createTask({ source: 'mailbox', target_node: 'local', workspace_mode: 'host', title: 'Host check', body: 'Check hostname',
     avoid_nodes: ['LINUX-NODE'], excluded_nodes: ['HEALTHY-NODE'] });
   await createScheduler({ store: f.store, getNodes: () => f.nodes, lightWorker: { runTask: () => assert.fail('no fallback to excluded nodes') },
     sendToNode: (id, message) => { dispatches.push({ id, ...message }); return true; } }).tick();
@@ -184,7 +184,7 @@ test('server wires autonomous recovery and sends no task.notify or email while o
   const linux = connect('LINUX-NODE');connect('HEALTHY-NODE');
   await app.scheduler.tick();await delay(10);
   const task = app.store.createTask({ source: 'mailbox', title: 'Inspect source', body: 'Read source.mjs',
-    target_repo: 'Fixture/board', target_node: 'auto', workspace_mode: 'repository', status: 'running' });
+    target_repo: 'Fixture/board', target_node: 'local', workspace_mode: 'repository', status: 'running' });
   const pp = app.store.createPassport({ task_id: task.id, node_id: 'LINUX-NODE', engine: 'claude-p', model_group: 'fixture', status: 'active' });
   linux.emit('message', Buffer.from(JSON.stringify({ type: 'task.result', task_id: task.id, passport_id: pp.id, ...failure })));
   for (let i = 0; i < 200 && sent.filter(m => m.type === 'task.dispatch').length < 2; i++) await delay(5);
@@ -359,4 +359,46 @@ test('MCP rejects GET/DELETE with 405 Allow: POST, returns send_to_nera immediat
     body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'repo_read', arguments: { target_repo: 'MadebyNight/agent-memory', path: 'README.md' } } })
   })).json();
   assert.equal(repoRes.error?.message, 'repo_query_timeout');
+});
+
+test('evaluateWorkerResult trusts structured execution.executed=true without running prose failure regexes', () => {
+  const ok = evaluateWorkerResult({ id: 't-struct', source: 'mailbox', title: 'Check logs' }, { id: 'p-struct' }, {
+    status: 'completed',
+    exit_code: 0,
+    execution: { status: 'completed', executed: true },
+    accept_report: '已执行排查：之前日志出现 2 tests failed 与 无法读取目标服务，现已汇总给用户。'
+  });
+  assert.equal(ok.outcome, 'done');
+  const blocked = evaluateWorkerResult({ id: 't-struct-2', source: 'mailbox', title: 'Check logs' }, { id: 'p-struct-2' }, {
+    status: 'completed',
+    exit_code: 0,
+    execution: { status: 'blocked', executed: false, error_code: 'blocked_by_policy' },
+    accept_report: 'Completed'
+  });
+  assert.equal(blocked.outcome, 'failed');
+});
+
+test('settlement emits accepted/rejected/skipped acceptance telemetry without writing .nera-cloud-accept.log', async t => {
+  const store = new NeraStore(':memory:');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nera-accept-tel-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const events = [];
+  const settlement = createTaskSettlement({
+    store, memoryDir: root, getNodes: () => [node('LINUX-NODE')],
+    sendToNode: () => true, emitTelemetry: ev => events.push(ev),
+    deliverGithub: async () => {}, mailBridge: { sendReply: async () => ({ delivered: true }) }
+  });
+  const ghTask = store.createTask({ source: 'github_issue', target_repo: 'Org/repo', base_commit: 'a'.repeat(40), external_ref: 'https://github.com/Org/repo/issues/1', title: 'PR fix', body: 'Fix', status: 'running' });
+  const ghPp = store.createPassport({ task_id: ghTask.id, node_id: 'LINUX-NODE', engine: 'claude-p', model_group: 'fixture', repo_url: 'https://github.com/Org/repo.git', status: 'active' });
+  await settlement.receive(ghPp, {
+    status: 'completed', exit_code: 0, pr_url: 'https://github.com/Org/repo/pull/1',
+    acceptance: { verdict: 'passed', reviewer: 'independent', artifact: 'accept.md', repo_url: 'Org/repo', commit: 'a'.repeat(40), pr_url: 'https://github.com/Org/repo/pull/1', tests: [{ command: 'npm test', status: 'passed' }] },
+    accept_report: 'passed'
+  });
+  assert.equal(events.find(e => e.task_id === ghTask.id && e.module === 'acceptance')?.event, 'accepted');
+  const ghBad = store.createTask({ source: 'github_issue', target_repo: 'Org/repo', external_ref: 'https://github.com/Org/repo/issues/2', title: 'Missing accept', body: 'Fix', status: 'running' });
+  const ghBadPp = store.createPassport({ task_id: ghBad.id, node_id: 'LINUX-NODE', engine: 'claude-p', model_group: 'fixture', status: 'active' });
+  await settlement.receive(ghBadPp, { status: 'completed', exit_code: 0, accept_report: 'done without accept.md' });
+  assert.equal(events.find(e => e.task_id === ghBad.id && e.module === 'acceptance')?.event, 'rejected');
+  assert.equal(fs.existsSync(path.join(root, '.nera-cloud-accept.log')), false);
 });
